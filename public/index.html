@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ShareMovie · 极简超低延迟一起看</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div id="toast" class="toast" aria-live="polite"></div>
+
+  <!-- Lobby View -->
+  <main id="lobbyView" class="lobby">
+    <div class="lobby-card">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <h1>ShareMovie</h1>
+      </div>
+      <p class="subtitle">极简超低延迟（&lt;1秒）在线一起看 · 本地视频 / 网页视频 / 直链同步</p>
+
+      <div class="field">
+        <label for="nicknameInput">你的昵称（可选）</label>
+        <input id="nicknameInput" type="text" maxlength="20" placeholder="例如：小王（留空使用默认）" />
+      </div>
+
+      <div class="lobby-grid">
+        <section class="panel">
+          <h2>创建放映厅（我是房主）</h2>
+          <div class="field">
+            <label for="createPassword">房间密码（可选）</label>
+            <input id="createPassword" type="password" maxlength="32" placeholder="留空表示公开房间" />
+          </div>
+          <button id="createRoomBtn" class="btn btn-primary btn-full">创建房间并获取分享链接</button>
+        </section>
+
+        <section class="panel">
+          <h2>加入放映厅（我是观众）</h2>
+          <div class="field">
+            <label for="joinRoomId">房间码</label>
+            <input id="joinRoomId" type="text" maxlength="16" placeholder="输入 6 位房间码" style="text-transform: uppercase" />
+          </div>
+          <div class="field">
+            <label for="joinPassword">房间密码（如有）</label>
+            <input id="joinPassword" type="password" maxlength="32" placeholder="无密码可留空" />
+          </div>
+          <button id="joinRoomBtn" class="btn btn-secondary btn-full">加入观看</button>
+        </section>
+      </div>
+
+      <p class="lobby-tip">
+        提示：房主端推荐使用 PC 版 Chrome / Edge；观众端电脑和手机浏览器打开链接即可直接观看。
+      </p>
+    </div>
+  </main>
+
+  <!-- Room View -->
+  <div id="roomView" class="room hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-mini"><span class="brand-dot"></span>ShareMovie</span>
+        <div class="room-pill">
+          <span class="label">房间</span>
+          <strong id="roomCodeDisplay">------</strong>
+          <button id="copyLinkBtn" class="btn-chip" title="复制邀请链接">复制分享链接</button>
+        </div>
+        <span id="roleBadge" class="badge">房主</span>
+        <span id="peersBadge" class="badge badge-muted">在线 1 人</span>
+      </div>
+
+      <div class="topbar-right">
+        <div id="statsPill" class="stats-pill" title="实时连接延迟、码率与传输方式">
+          <span id="latencyText">延迟 --</span>
+          <span class="sep">·</span>
+          <span id="videoStatsText">等待画面</span>
+        </div>
+
+        <select id="qualitySelect" class="select-compact hidden" title="调整推流码率档位">
+          <option value="low">省流 720p (2M)</option>
+          <option value="medium" selected>电影 1080p (4.5M)</option>
+          <option value="high">高清 60fps (8M)</option>
+        </select>
+
+        <button id="toggleChatBtn" class="btn-ghost">聊天</button>
+        <button id="leaveRoomBtn" class="btn-danger-ghost">退出</button>
+      </div>
+    </header>
+
+    <!-- Host Source Selector Bar -->
+    <div id="hostToolbar" class="host-toolbar hidden">
+      <div class="source-tabs">
+        <button id="btnPickFile" class="source-btn" data-mode="file">📁 本地视频文件</button>
+        <button id="btnShareScreen" class="source-btn" data-mode="screen">🌐 共享网页 / 播放器</button>
+        <button id="btnModeUrl" class="source-btn" data-mode="url">🔗 视频直链同步</button>
+        <button id="btnStopShare" class="source-btn source-btn-stop hidden">■ 停止当前画面</button>
+      </div>
+      <input id="fileInput" type="file" accept="video/*,.mp4,.webm,.ogg,.mov" class="hidden" />
+
+      <div id="urlSyncBar" class="url-bar hidden">
+        <input id="urlInput" type="url" placeholder="粘贴视频直链（支持 .mp4 / .webm / .m3u8）" />
+        <button id="loadUrlBtn" class="btn btn-primary btn-sm">加载并同步</button>
+      </div>
+
+      <div id="hostHint" class="host-hint">
+        拖入本地 MP4/WebM 直接推流；看 B站 / YouTube / 爱奇艺或 MKV 请点「共享网页/播放器」并勾选「同时共享标签页音频」。
+      </div>
+    </div>
+
+    <div class="workspace">
+      <section id="stage" class="stage">
+        <!-- Host Local / Preview Video -->
+        <video id="hostVideo" class="video-el hidden" playsinline controls></video>
+        <!-- Viewer WebRTC Stream Video -->
+        <video id="remoteVideo" class="video-el hidden" playsinline autoplay></video>
+        <!-- Direct URL Sync Video (both host & viewer in URL mode) -->
+        <video id="syncVideo" class="video-el hidden" playsinline controls></video>
+
+        <!-- Empty Placeholder -->
+        <div id="emptyStage" class="stage-overlay">
+          <div class="empty-box">
+            <div class="empty-icon">🎬</div>
+            <h3 id="emptyTitle">准备开始放映</h3>
+            <p id="emptyDesc">点击上方「本地视频文件」或直接把视频拖到这里，也可以点击「共享网页 / 播放器」。</p>
+          </div>
+        </div>
+
+        <!-- Viewer Unmute / Autoplay Unlock Overlay -->
+        <div id="unmuteOverlay" class="stage-overlay hidden">
+          <button id="unmuteBtn" class="btn btn-primary btn-lg">🔊 点击画面开启声音观看</button>
+        </div>
+
+        <!-- Danmaku Layer -->
+        <div id="danmakuLayer" class="danmaku-layer" aria-hidden="true"></div>
+
+        <!-- Viewer Floating Bottom Control Bar (for WebRTC mode) -->
+        <div id="viewerControls" class="viewer-controls hidden">
+          <div class="vc-left">
+            <button id="vcMuteBtn" class="vc-btn" title="静音/取消静音">🔊</button>
+            <input id="vcVolume" type="range" min="0" max="1" step="0.05" value="1" class="vc-slider" title="音量" />
+            <span id="vcLiveDot" class="live-tag">● LIVE</span>
+          </div>
+          <div class="vc-right">
+            <button id="vcPipBtn" class="vc-btn" title="画中画">画中画</button>
+            <button id="vcFullscreenBtn" class="vc-btn" title="全屏">全屏</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Collapsible Chat Drawer -->
+      <aside id="chatDrawer" class="chat-drawer">
+        <div class="chat-header">
+          <span>实时聊天</span>
+          <label class="danmaku-toggle">
+            <input id="danmakuSwitch" type="checkbox" checked />
+            <span>飘屏弹幕</span>
+          </label>
+        </div>
+        <div id="chatMessages" class="chat-messages"></div>
+        <form id="chatForm" class="chat-form">
+          <input id="chatInput" type="text" maxlength="300" placeholder="发条消息或弹幕…" autocomplete="off" />
+          <button type="submit" class="btn btn-primary btn-sm">发送</button>
+        </form>
+      </aside>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

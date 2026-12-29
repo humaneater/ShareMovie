@@ -1,0 +1,756 @@
+import {
+  RoomRTC,
+  captureScreenOrTabStream,
+  captureVideoElementStream,
+} from '/webrtc.js';
+
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  ws: null,
+  rtc: null,
+  iceServers: [],
+  roomId: null,
+  clientId: null,
+  role: null,
+  hostId: null,
+  sourceMode: 'none', // 'none' | 'file' | 'screen' | 'url'
+  activeStream: null,
+  fileObjectUrl: null,
+  hlsInstance: null,
+  syncTimer: null,
+  pingTimer: null,
+  wsRttMs: null,
+  serverClockOffsetMs: 0,
+  suppressSyncEvents: false,
+  danmakuTrack: 0,
+};
+
+// Elements
+const lobbyView = $('lobbyView');
+const roomView = $('roomView');
+const toastEl = $('toast');
+const nicknameInput = $('nicknameInput');
+const createPassword = $('createPassword');
+const joinRoomId = $('joinRoomId');
+const joinPassword = $('joinPassword');
+
+const roomCodeDisplay = $('roomCodeDisplay');
+const roleBadge = $('roleBadge');
+const peersBadge = $('peersBadge');
+const latencyText = $('latencyText');
+const videoStatsText = $('videoStatsText');
+const qualitySelect = $('qualitySelect');
+const hostToolbar = $('hostToolbar');
+const urlSyncBar = $('urlSyncBar');
+const urlInput = $('urlInput');
+const btnStopShare = $('btnStopShare');
+
+const stage = $('stage');
+const hostVideo = $('hostVideo');
+const remoteVideo = $('remoteVideo');
+const syncVideo = $('syncVideo');
+const emptyStage = $('emptyStage');
+const emptyTitle = $('emptyTitle');
+const emptyDesc = $('emptyDesc');
+const unmuteOverlay = $('unmuteOverlay');
+const viewerControls = $('viewerControls');
+const danmakuLayer = $('danmakuLayer');
+const chatDrawer = $('chatDrawer');
+const chatMessages = $('chatMessages');
+const chatInput = $('chatInput');
+const danmakuSwitch = $('danmakuSwitch');
+
+let toastTimer = null;
+function showToast(msg) {
+  toastEl.textContent = msg;
+  toastEl.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2600);
+}
+
+function appendChat(text, sender = null, isSystem = false) {
+  const div = document.createElement('div');
+  div.className = isSystem ? 'chat-msg system' : 'chat-msg';
+  if (isSystem) {
+    div.textContent = text;
+  } else {
+    const span = document.createElement('span');
+    span.className = 'sender';
+    span.textContent = `${sender}:`;
+    div.appendChild(span);
+    div.appendChild(document.createTextNode(text));
+  }
+  chatMessages.appendChild(div);
+  chatMessages.scrollTop = chatMessages.scrollHeight;
+}
+
+function spawnDanmaku(text) {
+  if (!danmakuSwitch.checked) return;
+  const item = document.createElement('div');
+  item.className = 'danmaku-item';
+  item.textContent = text;
+  const topPct = 8 + ((state.danmakuTrack++ % 7) * 11);
+  item.style.top = `${topPct}%`;
+  danmakuLayer.appendChild(item);
+  item.addEventListener('animationend', () => item.remove());
+}
+
+async function fetchIceConfig() {
+  try {
+    const res = await fetch('/api/ice-config');
+    const data = await res.json();
+    state.iceServers = data.iceServers || [];
+  } catch {
+    state.iceServers = [{ urls: ['stun:stun.l.google.com:19302'] }];
+  }
+}
+
+function connectWebSocket() {
+  return new Promise((resolve, reject) => {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${location.host}/ws`);
+    state.ws = ws;
+
+    ws.onopen = () => {
+      startPingLoop();
+      resolve(ws);
+    };
+    ws.onerror = () => reject(new Error('无法连接到信令服务器'));
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        handleServerMessage(msg);
+      } catch {
+        // ignore invalid json
+      }
+    };
+    ws.onclose = () => {
+      stopPingLoop();
+      if (state.roomId) {
+        appendChat('与信令服务器断开连接', null, true);
+        showToast('网络连接已断开');
+      }
+    };
+  });
+}
+
+function sendWS(payload) {
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    state.ws.send(JSON.stringify(payload));
+  }
+}
+
+function startPingLoop() {
+  stopPingLoop();
+  const doPing = () => sendWS({ type: 'ping', clientTime: Date.now() });
+  doPing();
+  state.pingTimer = setInterval(doPing, 3000);
+}
+
+function stopPingLoop() {
+  if (state.pingTimer) {
+    clearInterval(state.pingTimer);
+    state.pingTimer = null;
+  }
+}
+
+function updateLatencyBadge(ms, extraText = null) {
+  if (typeof ms === 'number') {
+    const cls = ms < 300 ? 'good' : ms < 800 ? 'mid' : 'bad';
+    latencyText.innerHTML = `延迟 <strong class="${cls}">${ms} ms</strong>`;
+  } else {
+    latencyText.textContent = '延迟 --';
+  }
+  if (extraText !== null) {
+    videoStatsText.textContent = extraText;
+  }
+}
+
+function initRTC(role) {
+  if (state.rtc) state.rtc.destroy();
+  state.rtc = new RoomRTC({
+    role,
+    iceServers: state.iceServers,
+    sendSignal: (targetId, data) => sendWS({ type: 'signal', targetId, data }),
+    onRemoteStream: (stream) => {
+      if (state.sourceMode === 'url') return;
+      remoteVideo.srcObject = stream;
+      showPlayer('remote');
+      playWithAutoplayFallback(remoteVideo);
+    },
+    onStats: (s) => {
+      const rtt = typeof s.rttMs === 'number' ? s.rttMs : state.wsRttMs;
+      const res = s.width && s.height ? `${s.width}x${s.height}@${s.fps}fps` : '';
+      const mbps = s.bitrateKbps ? `${(s.bitrateKbps / 1000).toFixed(1)} Mbps` : '';
+      const parts = [res, mbps, s.transport].filter(Boolean);
+      updateLatencyBadge(rtt, parts.length ? parts.join(' · ') : '已连接');
+    },
+    onPeerState: (peerId, connState) => {
+      if (connState === 'failed') {
+        showToast('P2P 连接受限，请确认网络或配置 TURN 中转');
+      }
+    },
+  });
+}
+
+function playWithAutoplayFallback(videoEl) {
+  videoEl.muted = false;
+  const p = videoEl.play();
+  if (p && typeof p.catch === 'function') {
+    p.catch(() => {
+      videoEl.muted = true;
+      videoEl.play().catch(() => {});
+      unmuteOverlay.classList.remove('hidden');
+    });
+  }
+}
+
+function showPlayer(which) {
+  hostVideo.classList.toggle('hidden', which !== 'host');
+  remoteVideo.classList.toggle('hidden', which !== 'remote');
+  syncVideo.classList.toggle('hidden', which !== 'sync');
+  emptyStage.classList.toggle('hidden', which !== 'empty');
+  viewerControls.classList.toggle('hidden', !(state.role === 'viewer' && which === 'remote'));
+  if (which !== 'remote') {
+    unmuteOverlay.classList.add('hidden');
+  }
+}
+
+function enterRoomUI({ roomId, role, peersCount }) {
+  state.roomId = roomId;
+  state.role = role;
+  lobbyView.classList.add('hidden');
+  roomView.classList.remove('hidden');
+
+  roomCodeDisplay.textContent = roomId;
+  roleBadge.textContent = role === 'host' ? '房主' : '观众';
+  peersBadge.textContent = `在线 ${peersCount} 人`;
+
+  hostToolbar.classList.toggle('hidden', role !== 'host');
+  qualitySelect.classList.toggle('hidden', role !== 'host');
+
+  const url = new URL(location.href);
+  url.searchParams.set('room', roomId);
+  history.replaceState(null, '', url.toString());
+
+  if (role === 'host') {
+    emptyTitle.textContent = '放映厅已就绪';
+    emptyDesc.textContent = '点击「复制分享链接」发给朋友，然后选择本地视频、共享网页标签页，或粘贴视频直链开始放映。';
+  } else {
+    emptyTitle.textContent = '已进入放映厅，等待房主开播…';
+    emptyDesc.textContent = '房主开始播放本地视频或共享网页后，画面会自动出现在这里。';
+  }
+  showPlayer('empty');
+}
+
+function setActiveSourceButton(mode) {
+  document.querySelectorAll('.source-btn[data-mode]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.mode === mode);
+  });
+  urlSyncBar.classList.toggle('hidden', mode !== 'url');
+  btnStopShare.classList.toggle('hidden', mode === 'none');
+}
+
+async function stopHostMedia({ notify = true } = {}) {
+  if (state.syncTimer) {
+    clearInterval(state.syncTimer);
+    state.syncTimer = null;
+  }
+  if (state.activeStream) {
+    state.activeStream.getTracks().forEach((t) => t.stop());
+    state.activeStream = null;
+  }
+  if (state.fileObjectUrl) {
+    URL.revokeObjectURL(state.fileObjectUrl);
+    state.fileObjectUrl = null;
+  }
+  destroyHls();
+
+  hostVideo.pause();
+  hostVideo.srcObject = null;
+  hostVideo.removeAttribute('src');
+  hostVideo.load();
+
+  syncVideo.pause();
+  syncVideo.removeAttribute('src');
+  syncVideo.load();
+
+  if (state.rtc) {
+    await state.rtc.setLocalStream(null);
+  }
+  state.sourceMode = 'none';
+  setActiveSourceButton('none');
+  showPlayer('empty');
+  videoStatsText.textContent = '等待画面';
+  if (notify) {
+    sendWS({ type: 'source-mode', mode: 'none' });
+  }
+}
+
+async function startLocalFile(file) {
+  if (!file) return;
+  await stopHostMedia({ notify: false });
+
+  state.sourceMode = 'file';
+  setActiveSourceButton('file');
+  sendWS({ type: 'source-mode', mode: 'file' });
+
+  const objUrl = URL.createObjectURL(file);
+  state.fileObjectUrl = objUrl;
+  hostVideo.muted = false;
+  hostVideo.controls = true;
+  hostVideo.src = objUrl;
+  showPlayer('host');
+
+  await new Promise((resolve, reject) => {
+    hostVideo.onloadedmetadata = resolve;
+    hostVideo.onerror = () => reject(new Error('浏览器无法解码该视频格式，请改用「共享网页/播放器」播放 PotPlayer/VLC'));
+  });
+
+  await hostVideo.play();
+  const stream = captureVideoElementStream(hostVideo);
+  state.activeStream = stream;
+  await state.rtc.setLocalStream(stream);
+  showToast(`正在推送本地视频：${file.name}`);
+}
+
+async function startScreenShare() {
+  let stream;
+  try {
+    stream = await captureScreenOrTabStream();
+  } catch (err) {
+    if (err.name !== 'NotAllowedError') {
+      showToast(err.message || '无法启动共享');
+    }
+    return;
+  }
+
+  await stopHostMedia({ notify: false });
+  state.sourceMode = 'screen';
+  state.activeStream = stream;
+  setActiveSourceButton('screen');
+  sendWS({ type: 'source-mode', mode: 'screen' });
+
+  // Preview muted locally so host doesn't hear double audio
+  hostVideo.muted = true;
+  hostVideo.controls = false;
+  hostVideo.srcObject = stream;
+  showPlayer('host');
+  hostVideo.play().catch(() => {});
+
+  const videoTrack = stream.getVideoTracks()[0];
+  if (videoTrack) {
+    videoTrack.onended = () => {
+      if (state.activeStream === stream) {
+        stopHostMedia();
+        showToast('已停止网页/窗口共享');
+      }
+    };
+  }
+
+  const hasAudio = stream.getAudioTracks().length > 0;
+  await state.rtc.setLocalStream(stream);
+  showToast(hasAudio ? '已开始共享画面与声音' : '已共享画面（未检测到声音，若需声音请勾选“共享标签页音频”）');
+}
+
+// HLS dynamic loader (loaded on demand only when playing .m3u8)
+function destroyHls() {
+  if (state.hlsInstance) {
+    try {
+      state.hlsInstance.destroy();
+    } catch {
+      // ignore
+    }
+    state.hlsInstance = null;
+  }
+}
+
+async function ensureHlsLib() {
+  if (window.Hls) return window.Hls;
+  await new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js';
+    script.onload = resolve;
+    script.onerror = () => reject(new Error('无法加载 hls.js（请检查网络或使用 MP4 直链）'));
+    document.head.appendChild(script);
+  });
+  return window.Hls;
+}
+
+async function loadSyncVideoUrl(url) {
+  destroyHls();
+  showPlayer('sync');
+  const isM3u8 = /\.m3u8(\?|$)/i.test(url);
+  if (isM3u8 && !syncVideo.canPlayType('application/vnd.apple.mpegurl')) {
+    const Hls = await ensureHlsLib();
+    if (Hls.isSupported()) {
+      const hls = new Hls({ lowLatencyMode: true });
+      state.hlsInstance = hls;
+      hls.loadSource(url);
+      hls.attachMedia(syncVideo);
+      await new Promise((resolve) => hls.on(Hls.Events.MANIFEST_PARSED, resolve));
+      return;
+    }
+  }
+  syncVideo.src = url;
+}
+
+function broadcastUrlSync() {
+  if (state.role !== 'host' || state.sourceMode !== 'url' || !urlInput.value.trim()) return;
+  sendWS({
+    type: 'url-sync',
+    url: urlInput.value.trim(),
+    currentTime: syncVideo.currentTime || 0,
+    paused: syncVideo.paused,
+    playbackRate: syncVideo.playbackRate || 1,
+  });
+}
+
+async function startHostUrlSync(url) {
+  if (!url) {
+    showToast('请先输入视频直链');
+    return;
+  }
+  await stopHostMedia({ notify: false });
+  state.sourceMode = 'url';
+  setActiveSourceButton('url');
+  sendWS({ type: 'source-mode', mode: 'url' });
+
+  try {
+    await loadSyncVideoUrl(url);
+    syncVideo.play().catch(() => {});
+    broadcastUrlSync();
+    state.syncTimer = setInterval(broadcastUrlSync, 3000);
+    videoStatsText.textContent = '直链同步模式';
+    showToast('已加载视频直链并同步给观众');
+  } catch (err) {
+    showToast(err.message || '直链加载失败');
+  }
+}
+
+async function applyViewerUrlSync(syncState) {
+  if (!syncState || !syncState.url) return;
+  state.sourceMode = 'url';
+  if (syncVideo.dataset.loadedUrl !== syncState.url) {
+    syncVideo.dataset.loadedUrl = syncState.url;
+    try {
+      await loadSyncVideoUrl(syncState.url);
+    } catch (err) {
+      showToast(err.message || '直链加载失败');
+      return;
+    }
+  } else {
+    showPlayer('sync');
+  }
+
+  const nowServerMs = Date.now() + state.serverClockOffsetMs;
+  const elapsedSec = syncState.paused ? 0 : Math.max(0, (nowServerMs - syncState.serverTime) / 1000);
+  const targetTime = syncState.currentTime + elapsedSec * (syncState.playbackRate || 1);
+
+  state.suppressSyncEvents = true;
+  if (Math.abs((syncVideo.currentTime || 0) - targetTime) > 0.35) {
+    try {
+      syncVideo.currentTime = targetTime;
+    } catch {
+      // ignore if metadata not yet loaded
+    }
+  }
+  if (syncVideo.playbackRate !== (syncState.playbackRate || 1)) {
+    syncVideo.playbackRate = syncState.playbackRate || 1;
+  }
+  if (syncState.paused) {
+    syncVideo.pause();
+  } else {
+    playWithAutoplayFallback(syncVideo);
+  }
+  setTimeout(() => { state.suppressSyncEvents = false; }, 120);
+  videoStatsText.textContent = '直链同步中';
+}
+
+function handleServerMessage(msg) {
+  switch (msg.type) {
+    case 'pong': {
+      if (typeof msg.clientTime === 'number') {
+        const now = Date.now();
+        const rtt = Math.max(1, now - msg.clientTime);
+        state.wsRttMs = rtt;
+        if (typeof msg.serverTime === 'number') {
+          state.serverClockOffsetMs = msg.serverTime - (msg.clientTime + rtt / 2);
+        }
+        if (!state.rtc || state.rtc.peers.size === 0 || state.sourceMode === 'url') {
+          updateLatencyBadge(rtt);
+        }
+      }
+      break;
+    }
+
+    case 'error':
+      showToast(msg.message || '操作失败');
+      break;
+
+    case 'room-created':
+      state.clientId = msg.clientId;
+      initRTC('host');
+      enterRoomUI({ roomId: msg.roomId, role: 'host', peersCount: msg.peersCount });
+      appendChat(`放映厅 ${msg.roomId} 已创建，快把链接分享给朋友吧！`, null, true);
+      break;
+
+    case 'room-joined':
+      state.clientId = msg.clientId;
+      state.hostId = msg.hostId;
+      state.sourceMode = msg.sourceMode || 'none';
+      if (typeof msg.serverTime === 'number') {
+        state.serverClockOffsetMs = msg.serverTime - Date.now();
+      }
+      initRTC('viewer');
+      enterRoomUI({ roomId: msg.roomId, role: 'viewer', peersCount: msg.peersCount });
+      appendChat(`已加入 ${msg.hostName} 的放映厅`, null, true);
+      if (msg.sourceMode === 'url' && msg.syncState) {
+        applyViewerUrlSync(msg.syncState);
+      }
+      break;
+
+    case 'viewer-joined':
+      peersBadge.textContent = `在线 ${msg.peersCount} 人`;
+      appendChat(`${msg.nickname} 加入了放映厅`, null, true);
+      if (state.rtc) {
+        state.rtc.connectToViewer(msg.viewerId);
+      }
+      break;
+
+    case 'viewer-left':
+      peersBadge.textContent = `在线 ${msg.peersCount} 人`;
+      appendChat(`${msg.nickname} 离开了放映厅`, null, true);
+      if (state.rtc) {
+        state.rtc.removePeer(msg.viewerId);
+      }
+      break;
+
+    case 'room-stats':
+      peersBadge.textContent = `在线 ${msg.peersCount} 人`;
+      break;
+
+    case 'signal':
+      if (state.rtc) {
+        state.rtc.handleSignal(msg.fromId, msg.data).catch((e) => {
+          console.error('Signal error:', e);
+        });
+      }
+      break;
+
+    case 'source-mode':
+      state.sourceMode = msg.mode;
+      if (msg.mode === 'none') {
+        remoteVideo.srcObject = null;
+        syncVideo.pause();
+        showPlayer('empty');
+        videoStatsText.textContent = '等待画面';
+      } else if (msg.mode === 'file' || msg.mode === 'screen') {
+        syncVideo.pause();
+        if (remoteVideo.srcObject) {
+          showPlayer('remote');
+        }
+      }
+      break;
+
+    case 'url-sync':
+      if (state.role === 'viewer') {
+        applyViewerUrlSync(msg);
+      }
+      break;
+
+    case 'chat':
+      appendChat(msg.text, msg.nickname, false);
+      spawnDanmaku(`${msg.nickname}: ${msg.text}`);
+      break;
+
+    case 'host-left':
+      showToast(msg.message || '房主已离开');
+      appendChat(msg.message || '房主已离开房间', null, true);
+      leaveRoom(false);
+      break;
+  }
+}
+
+async function leaveRoom(closeWs = true) {
+  await stopHostMedia({ notify: false });
+  if (state.rtc) {
+    state.rtc.destroy();
+    state.rtc = null;
+  }
+  if (closeWs && state.ws) {
+    state.ws.close();
+  }
+  state.ws = null;
+  state.roomId = null;
+  state.role = null;
+  remoteVideo.srcObject = null;
+  chatMessages.innerHTML = '';
+
+  const url = new URL(location.href);
+  url.searchParams.delete('room');
+  history.replaceState(null, '', url.toString());
+
+  roomView.classList.add('hidden');
+  lobbyView.classList.remove('hidden');
+}
+
+// Event Wiring
+$('createRoomBtn').addEventListener('click', async () => {
+  try {
+    await fetchIceConfig();
+    await connectWebSocket();
+    sendWS({
+      type: 'create',
+      nickname: nicknameInput.value.trim(),
+      password: createPassword.value.trim(),
+    });
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+$('joinRoomBtn').addEventListener('click', async () => {
+  const code = joinRoomId.value.trim().toUpperCase();
+  if (!code) {
+    showToast('请输入房间码');
+    return;
+  }
+  try {
+    await fetchIceConfig();
+    await connectWebSocket();
+    sendWS({
+      type: 'join',
+      roomId: code,
+      nickname: nicknameInput.value.trim(),
+      password: joinPassword.value.trim(),
+    });
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+$('copyLinkBtn').addEventListener('click', async () => {
+  const shareUrl = `${location.origin}/?room=${encodeURIComponent(state.roomId)}`;
+  try {
+    await navigator.clipboard.writeText(shareUrl);
+    showToast('分享链接已复制，发给朋友即可直接观看！');
+  } catch {
+    prompt('请复制下方分享链接：', shareUrl);
+  }
+});
+
+$('leaveRoomBtn').addEventListener('click', () => leaveRoom(true));
+$('toggleChatBtn').addEventListener('click', () => chatDrawer.classList.toggle('hidden'));
+
+qualitySelect.addEventListener('change', () => {
+  if (state.rtc) {
+    state.rtc.setQuality(qualitySelect.value);
+    showToast(`画质档位已切换：${qualitySelect.selectedOptions[0].textContent}`);
+  }
+});
+
+// Host Source Controls
+$('btnPickFile').addEventListener('click', () => $('fileInput').click());
+$('fileInput').addEventListener('change', async (ev) => {
+  const file = ev.target.files?.[0];
+  ev.target.value = '';
+  if (file) {
+    try {
+      await startLocalFile(file);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+});
+
+$('btnShareScreen').addEventListener('click', () => startScreenShare());
+$('btnModeUrl').addEventListener('click', () => {
+  setActiveSourceButton('url');
+  urlInput.focus();
+});
+$('loadUrlBtn').addEventListener('click', () => startHostUrlSync(urlInput.value.trim()));
+$('btnStopShare').addEventListener('click', () => stopHostMedia());
+
+// Drag & Drop local video for Host
+stage.addEventListener('dragover', (e) => {
+  if (state.role !== 'host') return;
+  e.preventDefault();
+  stage.classList.add('dragover');
+});
+stage.addEventListener('dragleave', () => stage.classList.remove('dragover'));
+stage.addEventListener('drop', async (e) => {
+  if (state.role !== 'host') return;
+  e.preventDefault();
+  stage.classList.remove('dragover');
+  const file = e.dataTransfer?.files?.[0];
+  if (file) {
+    try {
+      await startLocalFile(file);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+});
+
+// Host URL Sync Video Events
+['play', 'pause', 'seeked', 'ratechange'].forEach((evt) => {
+  syncVideo.addEventListener(evt, () => {
+    if (state.role === 'host' && state.sourceMode === 'url' && !state.suppressSyncEvents) {
+      broadcastUrlSync();
+    }
+  });
+});
+
+// Viewer Controls
+$('unmuteBtn').addEventListener('click', () => {
+  const active = state.sourceMode === 'url' ? syncVideo : remoteVideo;
+  active.muted = false;
+  active.volume = Number($('vcVolume').value) || 1;
+  active.play().catch(() => {});
+  unmuteOverlay.classList.add('hidden');
+});
+
+$('vcMuteBtn').addEventListener('click', () => {
+  remoteVideo.muted = !remoteVideo.muted;
+  $('vcMuteBtn').textContent = remoteVideo.muted ? '🔇' : '🔊';
+});
+
+$('vcVolume').addEventListener('input', (e) => {
+  remoteVideo.volume = Number(e.target.value);
+  remoteVideo.muted = remoteVideo.volume === 0;
+  $('vcMuteBtn').textContent = remoteVideo.muted ? '🔇' : '🔊';
+});
+
+$('vcFullscreenBtn').addEventListener('click', () => {
+  if (!document.fullscreenElement) {
+    stage.requestFullscreen?.().catch(() => {});
+  } else {
+    document.exitFullscreen?.().catch(() => {});
+  }
+});
+
+$('vcPipBtn').addEventListener('click', () => {
+  if (document.pictureInPictureElement) {
+    document.exitPictureInPicture?.().catch(() => {});
+  } else if (remoteVideo.requestPictureInPicture) {
+    remoteVideo.requestPictureInPicture().catch(() => showToast('当前浏览器暂不支持画中画'));
+  }
+});
+
+// Chat form
+$('chatForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const text = chatInput.value.trim();
+  if (!text) return;
+  sendWS({ type: 'chat', text });
+  chatInput.value = '';
+});
+
+// Auto-fill room code from URL query (?room=XXXXXX)
+const initialRoom = new URLSearchParams(location.search).get('room');
+if (initialRoom) {
+  joinRoomId.value = initialRoom.toUpperCase();
+  joinRoomId.focus();
+}
