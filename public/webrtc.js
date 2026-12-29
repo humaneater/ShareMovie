@@ -11,7 +11,8 @@ export const QUALITY_PRESETS = {
 };
 
 /**
- * Enhance Opus SDP parameters for stereo music/movie fidelity instead of mono speech.
+ * Enhance Opus SDP parameters for high-fidelity stereo movie audio and disable DTX
+ * (DTX can cut off quiet/soft dialogue).
  */
 function tuneStereoAudioSdp(sdp) {
   if (!sdp) return sdp;
@@ -31,10 +32,12 @@ function tuneStereoAudioSdp(sdp) {
   const updated = lines.map((line) => {
     if (!line.startsWith(fmtpPrefix)) return line;
     found = true;
-    let out = line;
+    let out = line.replace(/;?usedtx=1/g, '');
     if (!out.includes('stereo=')) out += ';stereo=1';
     if (!out.includes('sprop-stereo=')) out += ';sprop-stereo=1';
-    if (!out.includes('maxaveragebitrate=')) out += ';maxaveragebitrate=128000';
+    if (!out.includes('usedtx=')) out += ';usedtx=0';
+    if (!out.includes('useinbandfec=')) out += ';useinbandfec=1';
+    if (!out.includes('maxaveragebitrate=')) out += ';maxaveragebitrate=192000';
     return out;
   });
 
@@ -44,11 +47,75 @@ function tuneStereoAudioSdp(sdp) {
       updated.splice(
         rtpmapIdx + 1,
         0,
-        `${fmtpPrefix}minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=128000`
+        `${fmtpPrefix}minptime=10;useinbandfec=1;usedtx=0;stereo=1;sprop-stereo=1;maxaveragebitrate=192000`
       );
     }
   }
   return updated.join('\r\n');
+}
+
+let sharedAudioCtx = null;
+const elementAudioGraphs = new WeakMap();
+
+function getAudioContext() {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return null;
+  if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+    sharedAudioCtx = new Ctx({ sampleRate: 48000 });
+  }
+  if (sharedAudioCtx.state === 'suspended') {
+    sharedAudioCtx.resume().catch(() => {});
+  }
+  return sharedAudioCtx;
+}
+
+/**
+ * Downmix any multi-channel (e.g. 5.1 surround where dialogue lives on Center channel)
+ * MediaStream audio cleanly into 2.0 stereo via ITU-R BS.775 speaker downmix.
+ */
+function downmixStreamAudioToStereo(rawStream) {
+  const rawAudioTracks = rawStream.getAudioTracks();
+  if (!rawAudioTracks.length) return { stream: rawStream, cleanup: null };
+
+  const ctx = getAudioContext();
+  if (!ctx) return { stream: rawStream, cleanup: null };
+
+  try {
+    const audioOnly = new MediaStream(rawAudioTracks);
+    const source = ctx.createMediaStreamSource(audioOnly);
+    const downmix = ctx.createGain();
+    downmix.channelCount = 2;
+    downmix.channelCountMode = 'explicit';
+    downmix.channelInterpretation = 'speakers';
+    downmix.gain.value = 1.0;
+
+    const dest = ctx.createMediaStreamDestination();
+    dest.channelCount = 2;
+    dest.channelCountMode = 'explicit';
+    dest.channelInterpretation = 'speakers';
+
+    source.connect(downmix);
+    downmix.connect(dest);
+
+    const outAudioTrack = dest.stream.getAudioTracks()[0];
+    if (outAudioTrack && 'contentHint' in outAudioTrack) {
+      outAudioTrack.contentHint = 'music';
+    }
+
+    const combined = new MediaStream([
+      ...rawStream.getVideoTracks(),
+      ...(outAudioTrack ? [outAudioTrack] : rawAudioTracks),
+    ]);
+
+    const cleanup = () => {
+      try { source.disconnect(); } catch {}
+      try { downmix.disconnect(); } catch {}
+      rawStream.getTracks().forEach((t) => t.stop());
+    };
+    return { stream: combined, cleanup };
+  } catch {
+    return { stream: rawStream, cleanup: null };
+  }
 }
 
 /**
@@ -58,7 +125,7 @@ export async function captureScreenOrTabStream() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
     throw new Error('当前浏览器不支持共享网页/窗口（请使用 PC 版 Chrome/Edge 并在 localhost 或 HTTPS 下打开）');
   }
-  const stream = await navigator.mediaDevices.getDisplayMedia({
+  const rawStream = await navigator.mediaDevices.getDisplayMedia({
     video: {
       frameRate: { ideal: 30, max: 60 },
       cursor: 'motion',
@@ -67,34 +134,104 @@ export async function captureScreenOrTabStream() {
       echoCancellation: false,
       noiseSuppression: false,
       autoGainControl: false,
-      channelCount: 2,
+      channelCount: { ideal: 2 },
       sampleRate: 48000,
     },
     systemAudio: 'include',
     surfaceSwitching: 'include',
   });
 
-  const videoTrack = stream.getVideoTracks()[0];
+  const videoTrack = rawStream.getVideoTracks()[0];
   if (videoTrack && 'contentHint' in videoTrack) {
     videoTrack.contentHint = 'motion';
   }
+  const rawAudioTrack = rawStream.getAudioTracks()[0];
+  if (rawAudioTrack && 'contentHint' in rawAudioTrack) {
+    rawAudioTrack.contentHint = 'music';
+  }
+
+  const { stream, cleanup } = downmixStreamAudioToStereo(rawStream);
+  stream._cleanupAudio = cleanup;
   return stream;
 }
 
 /**
- * Capture MediaStream directly from a local <video> element.
+ * Capture MediaStream from a local <video> element with explicit 5.1 -> 2.0 stereo
+ * downmix so Center-channel movie dialogue is never dropped by WebRTC.
  */
 export function captureVideoElementStream(videoEl) {
   const captureFn = videoEl.captureStream || videoEl.mozCaptureStream;
   if (!captureFn) {
     throw new Error('当前浏览器不支持本地视频直推，请改用「共享网页/窗口」模式或使用 Chrome/Edge');
   }
-  const stream = captureFn.call(videoEl);
-  const videoTrack = stream.getVideoTracks()[0];
-  if (videoTrack && 'contentHint' in videoTrack) {
-    videoTrack.contentHint = 'motion';
+  const rawStream = captureFn.call(videoEl);
+  const videoTracks = rawStream.getVideoTracks();
+  if (videoTracks[0] && 'contentHint' in videoTracks[0]) {
+    videoTracks[0].contentHint = 'motion';
   }
-  return stream;
+
+  const ctx = getAudioContext();
+  if (ctx) {
+    try {
+      let graph = elementAudioGraphs.get(videoEl);
+      if (!graph) {
+        const source = ctx.createMediaElementSource(videoEl);
+
+        // Local monitor path so host still hears the movie
+        const monitorGain = ctx.createGain();
+        monitorGain.gain.value = 1.0;
+        source.connect(monitorGain);
+        monitorGain.connect(ctx.destination);
+
+        // Explicit 5.1 -> 2.0 stereo downmix path for WebRTC viewers
+        const downmixGain = ctx.createGain();
+        downmixGain.channelCount = 2;
+        downmixGain.channelCountMode = 'explicit';
+        downmixGain.channelInterpretation = 'speakers';
+        downmixGain.gain.value = 1.0;
+
+        const dest = ctx.createMediaStreamDestination();
+        dest.channelCount = 2;
+        dest.channelCountMode = 'explicit';
+        dest.channelInterpretation = 'speakers';
+
+        source.connect(downmixGain);
+        downmixGain.connect(dest);
+
+        graph = { source, monitorGain, downmixGain, dest };
+        elementAudioGraphs.set(videoEl, graph);
+      }
+
+      graph.monitorGain.gain.value = 1.0;
+      const stereoAudioTrack = graph.dest.stream.getAudioTracks()[0];
+      if (stereoAudioTrack) {
+        if ('contentHint' in stereoAudioTrack) {
+          stereoAudioTrack.contentHint = 'music';
+        }
+        const combined = new MediaStream([...videoTracks, stereoAudioTrack]);
+        combined._cleanupAudio = () => {
+          graph.monitorGain.gain.value = 0.0;
+          videoTracks.forEach((t) => t.stop());
+        };
+        return combined;
+      }
+    } catch {
+      // Fallback to raw captureStream if Web Audio routing fails
+    }
+  }
+
+  const rawAudio = rawStream.getAudioTracks()[0];
+  if (rawAudio && 'contentHint' in rawAudio) {
+    rawAudio.contentHint = 'music';
+  }
+  return rawStream;
+}
+
+export function setVideoMonitorMuted(videoEl, muted) {
+  const graph = elementAudioGraphs.get(videoEl);
+  if (graph) {
+    graph.monitorGain.gain.value = muted ? 0.0 : 1.0;
+  }
 }
 
 export class RoomRTC {
@@ -148,7 +285,13 @@ export class RoomRTC {
 
     pc.ontrack = (ev) => {
       if (this.role === 'viewer' && this.onRemoteStream) {
-        const stream = ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream([ev.track]);
+        if (!entry.remoteStream) {
+          entry.remoteStream = ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream();
+        }
+        const stream = ev.streams && ev.streams[0] ? ev.streams[0] : entry.remoteStream;
+        if (!stream.getTracks().some((t) => t.id === ev.track.id)) {
+          stream.addTrack(ev.track);
+        }
         this.onRemoteStream(stream);
       }
     };

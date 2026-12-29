@@ -2,6 +2,7 @@ import {
   RoomRTC,
   captureScreenOrTabStream,
   captureVideoElementStream,
+  setVideoMonitorMuted,
 } from '/webrtc.js';
 
 const $ = (id) => document.getElementById(id);
@@ -173,9 +174,13 @@ function initRTC(role) {
     sendSignal: (targetId, data) => sendWS({ type: 'signal', targetId, data }),
     onRemoteStream: (stream) => {
       if (state.sourceMode === 'url') return;
-      remoteVideo.srcObject = stream;
-      showPlayer('remote');
-      playWithAutoplayFallback(remoteVideo);
+      if (remoteVideo.srcObject !== stream) {
+        remoteVideo.srcObject = stream;
+        showPlayer('remote');
+        playWithAutoplayFallback(remoteVideo);
+      } else if (remoteVideo.paused) {
+        playWithAutoplayFallback(remoteVideo);
+      }
     },
     onStats: (s) => {
       const hasRtcRtt = typeof s.rttMs === 'number';
@@ -257,9 +262,14 @@ async function stopHostMedia({ notify = true } = {}) {
     state.syncTimer = null;
   }
   if (state.activeStream) {
-    state.activeStream.getTracks().forEach((t) => t.stop());
+    if (typeof state.activeStream._cleanupAudio === 'function') {
+      state.activeStream._cleanupAudio();
+    } else {
+      state.activeStream.getTracks().forEach((t) => t.stop());
+    }
     state.activeStream = null;
   }
+  setVideoMonitorMuted(hostVideo, true);
   if (state.fileObjectUrl) {
     URL.revokeObjectURL(state.fileObjectUrl);
     state.fileObjectUrl = null;
@@ -332,6 +342,7 @@ async function startScreenShare() {
   sendWS({ type: 'source-mode', mode: 'screen' });
 
   // Preview muted locally so host doesn't hear double audio
+  setVideoMonitorMuted(hostVideo, true);
   hostVideo.muted = true;
   hostVideo.controls = false;
   hostVideo.srcObject = stream;
