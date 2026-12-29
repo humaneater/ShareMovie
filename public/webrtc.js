@@ -179,6 +179,7 @@ function downmixStreamAudioToStereo(rawStream) {
 
 /**
  * Capture a browser tab (Bilibili, YouTube, etc.) or desktop player window with high-fidelity audio.
+ * Uses the raw display audio track directly (avoids Chromium's silent MediaStreamAudioSourceNode bug).
  */
 export async function captureScreenOrTabStream() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
@@ -212,9 +213,214 @@ export async function captureScreenOrTabStream() {
     rawAudioTrack.contentHint = 'music';
   }
 
-  const { stream, cleanup } = downmixStreamAudioToStereo(rawStream);
-  stream._cleanupAudio = cleanup;
-  return stream;
+  return rawStream;
+}
+
+/**
+ * Capture system/tab audio alone (for attaching audio when sharing a Windows application window
+ * that Chrome's Window picker does not capture audio for).
+ */
+export async function captureExtraSystemAudio() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+    throw new Error('当前浏览器不支持采集系统音频');
+  }
+  const displayStream = await navigator.mediaDevices.getDisplayMedia({
+    video: { width: { ideal: 320 }, height: { ideal: 180 }, frameRate: { max: 5 } },
+    audio: {
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+      channelCount: { ideal: 2 },
+      sampleRate: 48000,
+    },
+    systemAudio: 'include',
+  });
+  const audioTracks = displayStream.getAudioTracks();
+  if (!audioTracks.length) {
+    displayStream.getTracks().forEach((t) => t.stop());
+    throw new Error('未采集到声音：请在弹窗选择「整个屏幕」或「标签页」，并勾选底部的「同时共享系统/标签页音频」');
+  }
+  audioTracks.forEach((t) => {
+    if ('contentHint' in t) t.contentHint = 'music';
+  });
+  return {
+    audioTrack: audioTracks[0],
+    cleanup: () => displayStream.getTracks().forEach((t) => t.stop()),
+  };
+}
+
+/**
+ * Real-time GPU WebGL HDR-to-SDR highlight & gamma tone-mapper.
+ * Counteracts overexposed / washed-out Windows HDR screen captures.
+ */
+export function createHdrToneMapper(rawStream, mode = 'hdr') {
+  const srcVideoTrack = rawStream.getVideoTracks()[0];
+  if (!srcVideoTrack || mode === 'off') {
+    return { stream: rawStream, setMode: () => {}, destroy: () => {} };
+  }
+
+  const video = document.createElement('video');
+  video.muted = true;
+  video.playsInline = true;
+  video.autoplay = true;
+  video.srcObject = new MediaStream([srcVideoTrack]);
+  video.play().catch(() => {});
+
+  const canvas = document.createElement('canvas');
+  const settings = srcVideoTrack.getSettings ? srcVideoTrack.getSettings() : {};
+  canvas.width = settings.width || 1920;
+  canvas.height = settings.height || 1080;
+
+  const gl = canvas.getContext('webgl2', { preserveDrawingBuffer: false, powerPreference: 'high-performance' })
+    || canvas.getContext('webgl', { preserveDrawingBuffer: false, powerPreference: 'high-performance' });
+
+  let currentMode = mode;
+  let stopped = false;
+  let rafId = null;
+
+  const PRESETS = {
+    // Tuned for Windows HDR overexposed/washed-out capture
+    hdr: { exposure: 0.62, gamma: 1.38, saturation: 1.22, blackLift: -0.025 },
+    'hdr-strong': { exposure: 0.48, gamma: 1.55, saturation: 1.30, blackLift: -0.04 },
+  };
+
+  let drawFrame;
+
+  if (gl) {
+    const vsSrc = `
+      attribute vec2 a_pos;
+      varying vec2 v_uv;
+      void main() {
+        v_uv = a_pos * 0.5 + 0.5;
+        v_uv.y = 1.0 - v_uv.y;
+        gl_Position = vec4(a_pos, 0.0, 1.0);
+      }
+    `;
+    const fsSrc = `
+      precision mediump float;
+      uniform sampler2D u_tex;
+      uniform float u_exposure;
+      uniform float u_gamma;
+      uniform float u_saturation;
+      uniform float u_blackLift;
+      varying vec2 v_uv;
+
+      vec3 acesFilm(vec3 x) {
+        const float a = 2.51;
+        const float b = 0.03;
+        const float c = 2.43;
+        const float d = 0.59;
+        const float e = 0.14;
+        return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+      }
+
+      void main() {
+        vec3 col = texture2D(u_tex, v_uv).rgb;
+        // Undo washed-out HDR brightness & lift
+        col = max(col + u_blackLift, 0.0);
+        // Apply gamma curve to restore shadow depth & skin tones
+        col = pow(col, vec3(u_gamma));
+        // Exposure + ACES filmic highlight roll-off
+        col = acesFilm(col * u_exposure * 1.45);
+        // Restore color richness lost in HDR->SDR clipping
+        float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+        col = clamp(mix(vec3(luma), col, u_saturation), 0.0, 1.0);
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `;
+
+    const compile = (type, src) => {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      return sh;
+    };
+    const prog = gl.createProgram();
+    gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
+    gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
+    gl.linkProgram(prog);
+    gl.useProgram(prog);
+
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    const posLoc = gl.getAttribLocation(prog, 'a_pos');
+    gl.enableVertexAttribArray(posLoc);
+    gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+    const uExposure = gl.getUniformLocation(prog, 'u_exposure');
+    const uGamma = gl.getUniformLocation(prog, 'u_gamma');
+    const uSat = gl.getUniformLocation(prog, 'u_saturation');
+    const uBlack = gl.getUniformLocation(prog, 'u_blackLift');
+
+    drawFrame = () => {
+      if (video.readyState >= 2) {
+        if (video.videoWidth && (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight)) {
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
+        }
+        gl.viewport(0, 0, canvas.width, canvas.height);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+        const p = PRESETS[currentMode] || PRESETS.hdr;
+        gl.uniform1f(uExposure, p.exposure);
+        gl.uniform1f(uGamma, p.gamma);
+        gl.uniform1f(uSat, p.saturation);
+        gl.uniform1f(uBlack, p.blackLift);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }
+    };
+  } else {
+    const ctx2d = canvas.getContext('2d');
+    drawFrame = () => {
+      if (video.readyState >= 2 && ctx2d) {
+        if (video.videoWidth && (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight)) {
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
+        }
+        ctx2d.filter = currentMode === 'hdr-strong'
+          ? 'brightness(0.68) contrast(1.28) saturate(1.28)'
+          : 'brightness(0.78) contrast(1.20) saturate(1.20)';
+        ctx2d.drawImage(video, 0, 0, canvas.width, canvas.height);
+      }
+    };
+  }
+
+  const loop = () => {
+    if (stopped) return;
+    drawFrame();
+    if (typeof video.requestVideoFrameCallback === 'function') {
+      video.requestVideoFrameCallback(loop);
+    } else {
+      rafId = requestAnimationFrame(loop);
+    }
+  };
+  loop();
+
+  const outStream = canvas.captureStream(60);
+  const outTrack = outStream.getVideoTracks()[0];
+  if (outTrack && 'contentHint' in outTrack) {
+    outTrack.contentHint = 'detail';
+  }
+
+  return {
+    videoTrack: outTrack,
+    setMode: (nextMode) => { currentMode = nextMode; },
+    destroy: () => {
+      stopped = true;
+      if (rafId) cancelAnimationFrame(rafId);
+      outTrack?.stop();
+      video.pause();
+      video.srcObject = null;
+    },
+  };
 }
 
 /**
@@ -357,30 +563,9 @@ export async function captureObsDeviceStream({ videoDeviceId, audioChoice }) {
 
   try {
     if (audioChoice === '__system__') {
-      const displayStream = await navigator.mediaDevices.getDisplayMedia({
-        video: { width: { ideal: 320 }, height: { ideal: 180 }, frameRate: { max: 5 } },
-        audio: {
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
-          channelCount: { ideal: 2 },
-          sampleRate: 48000,
-        },
-        systemAudio: 'include',
-      });
-      audioSourceStream = displayStream;
-      if (displayStream.getAudioTracks().length > 0) {
-        const downmixed = downmixStreamAudioToStereo(
-          new MediaStream(displayStream.getAudioTracks())
-        );
-        finalAudioTracks = downmixed.stream.getAudioTracks();
-        audioCleanup = () => {
-          if (downmixed.cleanup) downmixed.cleanup();
-          displayStream.getTracks().forEach((t) => t.stop());
-        };
-      } else {
-        displayStream.getTracks().forEach((t) => t.stop());
-      }
+      const extra = await captureExtraSystemAudio();
+      finalAudioTracks = [extra.audioTrack];
+      audioCleanup = extra.cleanup;
     } else if (audioChoice && audioChoice !== '__none__') {
       const micStream = await navigator.mediaDevices.getUserMedia({
         video: false,
@@ -394,12 +579,11 @@ export async function captureObsDeviceStream({ videoDeviceId, audioChoice }) {
         },
       });
       audioSourceStream = micStream;
-      const downmixed = downmixStreamAudioToStereo(micStream);
-      finalAudioTracks = downmixed.stream.getAudioTracks();
-      audioCleanup = () => {
-        if (downmixed.cleanup) downmixed.cleanup();
-        micStream.getTracks().forEach((t) => t.stop());
-      };
+      micStream.getAudioTracks().forEach((t) => {
+        if ('contentHint' in t) t.contentHint = 'music';
+      });
+      finalAudioTracks = micStream.getAudioTracks();
+      audioCleanup = () => micStream.getTracks().forEach((t) => t.stop());
     }
   } catch (err) {
     videoStream.getTracks().forEach((t) => t.stop());

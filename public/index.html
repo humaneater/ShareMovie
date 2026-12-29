@@ -67,6 +67,12 @@
           <span id="videoStatsText">等待画面</span>
         </div>
 
+        <select id="hdrSelect" class="select-compact hidden" title="Windows 开启 HDR 时如果画面发白过曝，可切换色彩校正">
+          <option value="off" selected>色彩: 原画</option>
+          <option value="hdr">色彩: HDR 校正</option>
+          <option value="hdr-strong">色彩: 强力 HDR 压高光</option>
+        </select>
+
         <select id="qualitySelect" class="select-compact hidden" title="调整推流码率档位">
           <option value="low">省流 720p (2.5M)</option>
           <option value="medium" selected>电影 1080p (6M)</option>
@@ -88,6 +94,7 @@
         <button id="btnShareScreen" class="source-btn" data-mode="screen">🖥️ 共享屏幕 / 程序窗口 / 网页</button>
         <button id="btnModeObs" class="source-btn" data-mode="obs">🎥 OBS 虚拟摄像机</button>
         <button id="btnModeUrl" class="source-btn" data-mode="url">🔗 视频直链同步</button>
+        <button id="btnAddAudio" class="source-btn source-btn-warn hidden">🔊 当前无声音 · 点此附加系统声音</button>
         <button id="btnStopShare" class="source-btn source-btn-stop hidden">■ 停止当前画面</button>
       </div>
       <input id="fileInput" type="file" accept="video/*,.mp4,.webm,.ogg,.mov" class="hidden" />

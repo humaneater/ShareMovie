@@ -3,6 +3,8 @@ import {
   captureScreenOrTabStream,
   captureVideoElementStream,
   captureObsDeviceStream,
+  captureExtraSystemAudio,
+  createHdrToneMapper,
   enumerateMediaDevices,
   setVideoMonitorMuted,
 } from '/webrtc.js';
@@ -19,6 +21,9 @@ const state = {
   hostId: null,
   sourceMode: 'none', // 'none' | 'file' | 'screen' | 'url'
   activeStream: null,
+  extraAudioTrack: null,
+  extraAudioCleanup: null,
+  hdrMapper: null,
   fileObjectUrl: null,
   hlsInstance: null,
   syncTimer: null,
@@ -43,6 +48,7 @@ const roleBadge = $('roleBadge');
 const peersBadge = $('peersBadge');
 const latencyText = $('latencyText');
 const videoStatsText = $('videoStatsText');
+const hdrSelect = $('hdrSelect');
 const qualitySelect = $('qualitySelect');
 const hostToolbar = $('hostToolbar');
 const obsBar = $('obsBar');
@@ -50,6 +56,7 @@ const obsVideoSelect = $('obsVideoSelect');
 const obsAudioSelect = $('obsAudioSelect');
 const urlSyncBar = $('urlSyncBar');
 const urlInput = $('urlInput');
+const btnAddAudio = $('btnAddAudio');
 const btnStopShare = $('btnStopShare');
 
 const stage = $('stage');
@@ -274,6 +281,7 @@ function enterRoomUI({ roomId, role, peersCount }) {
   peersBadge.textContent = `在线 ${peersCount} 人`;
 
   hostToolbar.classList.toggle('hidden', role !== 'host');
+  hdrSelect.classList.toggle('hidden', role !== 'host');
   qualitySelect.classList.toggle('hidden', role !== 'host');
   reconnectBtn.classList.toggle('hidden', role !== 'viewer');
 
@@ -300,11 +308,53 @@ function setActiveSourceButton(mode) {
   btnStopShare.classList.toggle('hidden', mode === 'none');
 }
 
+async function publishHostStream() {
+  if (!state.activeStream) return;
+  if (state.hdrMapper) {
+    state.hdrMapper.destroy();
+    state.hdrMapper = null;
+  }
+
+  let videoTrack = state.activeStream.getVideoTracks()[0] || null;
+  const hdrMode = hdrSelect.value;
+  if (videoTrack && hdrMode !== 'off') {
+    state.hdrMapper = createHdrToneMapper(state.activeStream, hdrMode);
+    if (state.hdrMapper.videoTrack) {
+      videoTrack = state.hdrMapper.videoTrack;
+    }
+  }
+
+  const audioTrack = state.extraAudioTrack || state.activeStream.getAudioTracks()[0] || null;
+  const outTracks = [];
+  if (videoTrack) outTracks.push(videoTrack);
+  if (audioTrack) outTracks.push(audioTrack);
+  const outgoing = new MediaStream(outTracks);
+
+  // Update preview if in screen/obs mode so host immediately sees HDR correction result
+  if (state.sourceMode === 'screen') {
+    hostVideo.srcObject = new MediaStream(videoTrack ? [videoTrack] : []);
+    hostVideo.play().catch(() => {});
+  }
+
+  btnAddAudio.classList.toggle('hidden', Boolean(audioTrack) || state.sourceMode !== 'screen');
+  await state.rtc.setLocalStream(outgoing);
+}
+
 async function stopHostMedia({ notify = true } = {}) {
   if (state.syncTimer) {
     clearInterval(state.syncTimer);
     state.syncTimer = null;
   }
+  if (state.hdrMapper) {
+    state.hdrMapper.destroy();
+    state.hdrMapper = null;
+  }
+  if (state.extraAudioCleanup) {
+    state.extraAudioCleanup();
+    state.extraAudioCleanup = null;
+    state.extraAudioTrack = null;
+  }
+  btnAddAudio.classList.add('hidden');
   if (state.activeStream) {
     if (typeof state.activeStream._cleanupAudio === 'function') {
       state.activeStream._cleanupAudio();
@@ -364,7 +414,7 @@ async function startLocalFile(file) {
   await hostVideo.play();
   const stream = captureVideoElementStream(hostVideo);
   state.activeStream = stream;
-  await state.rtc.setLocalStream(stream);
+  await publishHostStream();
   showToast(`正在推送本地视频：${file.name}`);
 }
 
@@ -404,8 +454,12 @@ async function startScreenShare() {
   }
 
   const hasAudio = stream.getAudioTracks().length > 0;
-  await state.rtc.setLocalStream(stream);
-  showToast(hasAudio ? '已开始共享画面与声音' : '已共享画面（未检测到声音，若需声音请勾选“共享标签页/系统音频”）');
+  await publishHostStream();
+  showToast(
+    hasAudio
+      ? '已开始共享画面与声音'
+      : '共享单个程序窗口时浏览器不带声音，请点击上方黄色「附加系统声音」按钮补上声音！'
+  );
 }
 
 async function refreshObsDevices(requestPermission = true) {
@@ -507,8 +561,24 @@ async function startObsStream() {
   }
 
   const hasAudio = stream.getAudioTracks().length > 0;
-  await state.rtc.setLocalStream(stream);
-  showToast(hasAudio ? '已开始推送 OBS 画面与声音' : '已开始推送 OBS 画面（无声音）');
+  await publishHostStream();
+  showToast(hasAudio ? '已开始推送 OBS 画面与声音' : '已开始推送 OBS 画面（点上方黄色按钮可附加系统声音）');
+}
+
+async function attachExtraSystemAudio() {
+  if (!state.activeStream) return;
+  try {
+    const extra = await captureExtraSystemAudio();
+    if (state.extraAudioCleanup) state.extraAudioCleanup();
+    state.extraAudioTrack = extra.audioTrack;
+    state.extraAudioCleanup = extra.cleanup;
+    await publishHostStream();
+    showToast('已成功附加系统声音，观众现在可以听到游戏/程序声音了！');
+  } catch (err) {
+    if (err.name !== 'NotAllowedError') {
+      showToast(err.message || '附加系统声音失败');
+    }
+  }
 }
 
 // HLS dynamic loader (loaded on demand only when playing .m3u8)
@@ -837,6 +907,13 @@ remoteVideo.addEventListener('dblclick', () => {
   }
 });
 
+hdrSelect.addEventListener('change', async () => {
+  if (state.activeStream && state.role === 'host') {
+    await publishHostStream();
+    showToast(`色彩模式已切换：${hdrSelect.selectedOptions[0].textContent}`);
+  }
+});
+
 qualitySelect.addEventListener('change', () => {
   if (state.rtc) {
     state.rtc.setQuality(qualitySelect.value);
@@ -870,6 +947,7 @@ $('btnModeUrl').addEventListener('click', () => {
   urlInput.focus();
 });
 $('loadUrlBtn').addEventListener('click', () => startHostUrlSync(urlInput.value.trim()));
+btnAddAudio.addEventListener('click', () => attachExtraSystemAudio());
 $('btnStopShare').addEventListener('click', () => stopHostMedia());
 
 // Drag & Drop local video for Host
