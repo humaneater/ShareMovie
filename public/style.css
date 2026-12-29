@@ -406,7 +406,12 @@ input:focus, select:focus {
   justify-content: space-between;
   z-index: 20;
   opacity: 0.92;
-  transition: opacity 0.2s;
+  transition: opacity 0.25s ease, transform 0.25s ease;
+}
+.viewer-controls.auto-hidden {
+  opacity: 0;
+  transform: translateY(8px);
+  pointer-events: none;
 }
 .vc-left, .vc-right {
   display: flex;

@@ -25,6 +25,8 @@ const state = {
   serverClockOffsetMs: 0,
   suppressSyncEvents: false,
   danmakuTrack: 0,
+  controlsForceHidden: false,
+  controlsHideTimer: null,
 };
 
 // Elements
@@ -54,6 +56,7 @@ const emptyTitle = $('emptyTitle');
 const emptyDesc = $('emptyDesc');
 const unmuteOverlay = $('unmuteOverlay');
 const viewerControls = $('viewerControls');
+const toggleControlsBtn = $('toggleControlsBtn');
 const danmakuLayer = $('danmakuLayer');
 const chatDrawer = $('chatDrawer');
 const chatMessages = $('chatMessages');
@@ -215,9 +218,41 @@ function showPlayer(which) {
   remoteVideo.classList.toggle('hidden', which !== 'remote');
   syncVideo.classList.toggle('hidden', which !== 'sync');
   emptyStage.classList.toggle('hidden', which !== 'empty');
-  viewerControls.classList.toggle('hidden', !(state.role === 'viewer' && which === 'remote'));
+  const isViewerRemote = state.role === 'viewer' && which === 'remote';
+  toggleControlsBtn.classList.toggle('hidden', !isViewerRemote);
+  viewerControls.classList.toggle('hidden', !(isViewerRemote && !state.controlsForceHidden));
+  if (isViewerRemote && !state.controlsForceHidden) {
+    revealViewerControlsTemporarily();
+  }
   if (which !== 'remote') {
     unmuteOverlay.classList.add('hidden');
+  }
+}
+
+function revealViewerControlsTemporarily() {
+  if (state.role !== 'viewer' || state.controlsForceHidden || viewerControls.classList.contains('hidden')) {
+    return;
+  }
+  viewerControls.classList.remove('auto-hidden');
+  clearTimeout(state.controlsHideTimer);
+  state.controlsHideTimer = setTimeout(() => {
+    if (!viewerControls.matches(':hover')) {
+      viewerControls.classList.add('auto-hidden');
+    }
+  }, 2500);
+}
+
+function setViewerControlsHidden(forceHidden) {
+  state.controlsForceHidden = forceHidden;
+  clearTimeout(state.controlsHideTimer);
+  if (forceHidden) {
+    viewerControls.classList.add('hidden');
+    viewerControls.classList.remove('auto-hidden');
+    toggleControlsBtn.textContent = '显示底栏';
+  } else {
+    viewerControls.classList.remove('hidden');
+    toggleControlsBtn.textContent = '底栏';
+    revealViewerControlsTemporarily();
   }
 }
 
@@ -595,6 +630,10 @@ async function leaveRoom(closeWs = true) {
   state.ws = null;
   state.roomId = null;
   state.role = null;
+  state.controlsForceHidden = false;
+  clearTimeout(state.controlsHideTimer);
+  toggleControlsBtn.textContent = '底栏';
+  toggleControlsBtn.classList.add('hidden');
   remoteVideo.srcObject = null;
   chatMessages.innerHTML = '';
 
@@ -655,6 +694,28 @@ $('copyLinkBtn').addEventListener('click', async () => {
 
 $('leaveRoomBtn').addEventListener('click', () => leaveRoom(true));
 $('toggleChatBtn').addEventListener('click', () => chatDrawer.classList.toggle('hidden'));
+toggleControlsBtn.addEventListener('click', () => setViewerControlsHidden(!state.controlsForceHidden));
+$('vcHideBtn').addEventListener('click', () => setViewerControlsHidden(true));
+
+stage.addEventListener('mousemove', () => revealViewerControlsTemporarily());
+stage.addEventListener('mouseleave', () => {
+  if (state.role === 'viewer' && !state.controlsForceHidden) {
+    clearTimeout(state.controlsHideTimer);
+    viewerControls.classList.add('auto-hidden');
+  }
+});
+remoteVideo.addEventListener('click', () => {
+  if (state.role === 'viewer' && !state.controlsForceHidden) {
+    revealViewerControlsTemporarily();
+  }
+});
+remoteVideo.addEventListener('dblclick', () => {
+  if (!document.fullscreenElement) {
+    stage.requestFullscreen?.().catch(() => {});
+  } else {
+    document.exitFullscreen?.().catch(() => {});
+  }
+});
 
 qualitySelect.addEventListener('change', () => {
   if (state.rtc) {
