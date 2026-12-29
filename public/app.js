@@ -31,9 +31,7 @@ const lobbyView = $('lobbyView');
 const roomView = $('roomView');
 const toastEl = $('toast');
 const nicknameInput = $('nicknameInput');
-const createPassword = $('createPassword');
 const joinRoomId = $('joinRoomId');
-const joinPassword = $('joinPassword');
 
 const roomCodeDisplay = $('roomCodeDisplay');
 const roleBadge = $('roleBadge');
@@ -155,12 +153,12 @@ function stopPingLoop() {
   }
 }
 
-function updateLatencyBadge(ms, extraText = null) {
+function updateLatencyBadge(ms, extraText = null, label = '信令') {
   if (typeof ms === 'number') {
     const cls = ms < 300 ? 'good' : ms < 800 ? 'mid' : 'bad';
-    latencyText.innerHTML = `延迟 <strong class="${cls}">${ms} ms</strong>`;
+    latencyText.innerHTML = `${label} <strong class="${cls}">${ms} ms</strong>`;
   } else {
-    latencyText.textContent = '延迟 --';
+    latencyText.textContent = `${label} --`;
   }
   if (extraText !== null) {
     videoStatsText.textContent = extraText;
@@ -180,11 +178,12 @@ function initRTC(role) {
       playWithAutoplayFallback(remoteVideo);
     },
     onStats: (s) => {
-      const rtt = typeof s.rttMs === 'number' ? s.rttMs : state.wsRttMs;
+      const hasRtcRtt = typeof s.rttMs === 'number';
+      const rtt = hasRtcRtt ? s.rttMs : state.wsRttMs;
       const res = s.width && s.height ? `${s.width}x${s.height}@${s.fps}fps` : '';
       const mbps = s.bitrateKbps ? `${(s.bitrateKbps / 1000).toFixed(1)} Mbps` : '';
       const parts = [res, mbps, s.transport].filter(Boolean);
-      updateLatencyBadge(rtt, parts.length ? parts.join(' · ') : '已连接');
+      updateLatencyBadge(rtt, parts.length ? parts.join(' · ') : '已连接', hasRtcRtt ? '视频延迟' : '信令');
     },
     onPeerState: (peerId, connState) => {
       if (connState === 'failed') {
@@ -597,23 +596,9 @@ async function leaveRoom(closeWs = true) {
 }
 
 // Event Wiring
-$('createRoomBtn').addEventListener('click', async () => {
-  try {
-    await fetchIceConfig();
-    await connectWebSocket();
-    sendWS({
-      type: 'create',
-      nickname: nicknameInput.value.trim(),
-      password: createPassword.value.trim(),
-    });
-  } catch (err) {
-    showToast(err.message);
-  }
-});
-
-$('joinRoomBtn').addEventListener('click', async () => {
-  const code = joinRoomId.value.trim().toUpperCase();
-  if (!code) {
+async function joinRoomByCode(code) {
+  const cleanCode = code.trim().toUpperCase();
+  if (!cleanCode) {
     showToast('请输入房间码');
     return;
   }
@@ -622,14 +607,30 @@ $('joinRoomBtn').addEventListener('click', async () => {
     await connectWebSocket();
     sendWS({
       type: 'join',
-      roomId: code,
+      roomId: cleanCode,
       nickname: nicknameInput.value.trim(),
-      password: joinPassword.value.trim(),
+      password: '',
+    });
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+$('createRoomBtn').addEventListener('click', async () => {
+  try {
+    await fetchIceConfig();
+    await connectWebSocket();
+    sendWS({
+      type: 'create',
+      nickname: nicknameInput.value.trim(),
+      password: '',
     });
   } catch (err) {
     showToast(err.message);
   }
 });
+
+$('joinRoomBtn').addEventListener('click', () => joinRoomByCode(joinRoomId.value));
 
 $('copyLinkBtn').addEventListener('click', async () => {
   const shareUrl = `${location.origin}/?room=${encodeURIComponent(state.roomId)}`;
@@ -748,9 +749,9 @@ $('chatForm').addEventListener('submit', (e) => {
   chatInput.value = '';
 });
 
-// Auto-fill room code from URL query (?room=XXXXXX)
+// Auto-join directly when opening a share link (?room=XXXXXX)
 const initialRoom = new URLSearchParams(location.search).get('room');
 if (initialRoom) {
   joinRoomId.value = initialRoom.toUpperCase();
-  joinRoomId.focus();
+  joinRoomByCode(initialRoom);
 }

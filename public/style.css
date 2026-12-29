@@ -188,6 +188,12 @@ input:focus, select:focus {
   font-size: 15px;
   margin-bottom: 14px;
 }
+.panel-desc {
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.6;
+  margin-bottom: 18px;
+}
 .lobby-tip {
   margin-top: 18px;
   font-size: 12px;

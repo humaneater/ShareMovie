@@ -26,24 +26,17 @@
       <div class="lobby-grid">
         <section class="panel">
           <h2>创建放映厅（我是房主）</h2>
-          <div class="field">
-            <label for="createPassword">房间密码（可选）</label>
-            <input id="createPassword" type="password" maxlength="32" placeholder="留空表示公开房间" />
-          </div>
-          <button id="createRoomBtn" class="btn btn-primary btn-full">创建房间并获取分享链接</button>
+          <p class="panel-desc">无需密码，一键创建房间并生成邀请链接，发给朋友即可直接进房观看。</p>
+          <button id="createRoomBtn" class="btn btn-primary btn-full">一键创建房间</button>
         </section>
 
         <section class="panel">
           <h2>加入放映厅（我是观众）</h2>
           <div class="field">
             <label for="joinRoomId">房间码</label>
-            <input id="joinRoomId" type="text" maxlength="16" placeholder="输入 6 位房间码" style="text-transform: uppercase" />
+            <input id="joinRoomId" type="text" maxlength="16" placeholder="输入 6 位房间码（点分享链接会自动加入）" style="text-transform: uppercase" />
           </div>
-          <div class="field">
-            <label for="joinPassword">房间密码（如有）</label>
-            <input id="joinPassword" type="password" maxlength="32" placeholder="无密码可留空" />
-          </div>
-          <button id="joinRoomBtn" class="btn btn-secondary btn-full">加入观看</button>
+          <button id="joinRoomBtn" class="btn btn-secondary btn-full">直接加入观看</button>
         </section>
       </div>
 
