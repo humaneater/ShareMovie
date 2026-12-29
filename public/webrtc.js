@@ -289,6 +289,135 @@ export function captureVideoElementStream(videoEl) {
   return rawStream;
 }
 
+/**
+ * List available videoinput (e.g. OBS Virtual Camera) and audioinput devices.
+ * Prompts for temporary permission if labels are hidden by browser privacy rules.
+ */
+export async function enumerateMediaDevices(requestPermission = false) {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+    throw new Error('当前浏览器不支持枚举摄像机/采集设备（请使用 PC 版 Chrome/Edge 并在 HTTPS 下打开）');
+  }
+  let devices = await navigator.mediaDevices.enumerateDevices();
+  const hasLabels = devices.some((d) => d.label && d.label.trim().length > 0);
+
+  if (requestPermission && !hasLabels && navigator.mediaDevices.getUserMedia) {
+    let temp = null;
+    try {
+      temp = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+    } catch {
+      try {
+        temp = await navigator.mediaDevices.getUserMedia({ video: true });
+      } catch {
+        // User denied or no camera; continue with whatever enumerateDevices returns
+      }
+    } finally {
+      if (temp) temp.getTracks().forEach((t) => t.stop());
+    }
+    devices = await navigator.mediaDevices.enumerateDevices();
+  }
+
+  return {
+    videoDevices: devices.filter((d) => d.kind === 'videoinput'),
+    audioDevices: devices.filter((d) => d.kind === 'audioinput'),
+  };
+}
+
+/**
+ * Capture OBS Virtual Camera (or any capture card / camera) at up to 1080p60,
+ * optionally combined with either a selected audio input device (VB-Cable / Stereo Mix)
+ * or system/tab audio captured via getDisplayMedia (no virtual audio cable needed).
+ */
+export async function captureObsDeviceStream({ videoDeviceId, audioChoice }) {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    throw new Error('当前浏览器不支持调用 OBS 虚拟摄像机（请确保通过 HTTPS 打开）');
+  }
+
+  const videoConstraints = {
+    width: { ideal: 1920 },
+    height: { ideal: 1080 },
+    frameRate: { ideal: 60, max: 60 },
+  };
+  if (videoDeviceId) {
+    videoConstraints.deviceId = { exact: videoDeviceId };
+  }
+
+  const videoStream = await navigator.mediaDevices.getUserMedia({
+    video: videoConstraints,
+    audio: false,
+  });
+
+  const videoTrack = videoStream.getVideoTracks()[0];
+  if (videoTrack && 'contentHint' in videoTrack) {
+    videoTrack.contentHint = 'detail';
+  }
+
+  let audioSourceStream = null;
+  let audioCleanup = null;
+  let finalAudioTracks = [];
+
+  try {
+    if (audioChoice === '__system__') {
+      const displayStream = await navigator.mediaDevices.getDisplayMedia({
+        video: { width: { ideal: 320 }, height: { ideal: 180 }, frameRate: { max: 5 } },
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: { ideal: 2 },
+          sampleRate: 48000,
+        },
+        systemAudio: 'include',
+      });
+      audioSourceStream = displayStream;
+      if (displayStream.getAudioTracks().length > 0) {
+        const downmixed = downmixStreamAudioToStereo(
+          new MediaStream(displayStream.getAudioTracks())
+        );
+        finalAudioTracks = downmixed.stream.getAudioTracks();
+        audioCleanup = () => {
+          if (downmixed.cleanup) downmixed.cleanup();
+          displayStream.getTracks().forEach((t) => t.stop());
+        };
+      } else {
+        displayStream.getTracks().forEach((t) => t.stop());
+      }
+    } else if (audioChoice && audioChoice !== '__none__') {
+      const micStream = await navigator.mediaDevices.getUserMedia({
+        video: false,
+        audio: {
+          deviceId: { exact: audioChoice },
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: { ideal: 2 },
+          sampleRate: 48000,
+        },
+      });
+      audioSourceStream = micStream;
+      const downmixed = downmixStreamAudioToStereo(micStream);
+      finalAudioTracks = downmixed.stream.getAudioTracks();
+      audioCleanup = () => {
+        if (downmixed.cleanup) downmixed.cleanup();
+        micStream.getTracks().forEach((t) => t.stop());
+      };
+    }
+  } catch (err) {
+    videoStream.getTracks().forEach((t) => t.stop());
+    if (audioSourceStream) audioSourceStream.getTracks().forEach((t) => t.stop());
+    throw err;
+  }
+
+  const combined = new MediaStream([
+    ...(videoTrack ? [videoTrack] : []),
+    ...finalAudioTracks,
+  ]);
+  combined._cleanupAudio = () => {
+    videoStream.getTracks().forEach((t) => t.stop());
+    if (audioCleanup) audioCleanup();
+  };
+  return combined;
+}
+
 export function setVideoMonitorMuted(videoEl, muted) {
   const graph = elementAudioGraphs.get(videoEl);
   if (graph) {
@@ -626,6 +755,14 @@ export class RoomRTC {
           }
         });
 
+        const connState = primary.pc.connectionState;
+        let transportLabel = isRelay ? 'TURN 中转' : 'P2P 直连';
+        if (connState === 'new' || connState === 'connecting') {
+          transportLabel = 'P2P 连接中…';
+        } else if (connState === 'failed' || connState === 'disconnected') {
+          transportLabel = 'P2P 受限/断开';
+        }
+
         this.onStats({
           rttMs,
           width,
@@ -633,8 +770,8 @@ export class RoomRTC {
           fps,
           bitrateKbps,
           limitReason,
-          transport: isRelay ? 'TURN 中转' : 'P2P 直连',
-          state: primary.pc.connectionState,
+          transport: transportLabel,
+          state: connState,
         });
       } catch {
         // Ignore transient stats errors

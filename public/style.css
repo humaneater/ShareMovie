@@ -328,6 +328,33 @@ input:focus, select:focus {
   padding: 7px 12px;
   font-size: 13px;
 }
+.obs-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: rgba(99, 102, 241, 0.08);
+  border: 1px solid rgba(99, 102, 241, 0.28);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.obs-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.obs-select {
+  width: auto !important;
+  min-width: 220px;
+  flex: 1;
+  padding: 7px 10px !important;
+  font-size: 13px;
+}
+.obs-tip {
+  font-size: 12px;
+  color: #c7d2fe;
+  line-height: 1.5;
+}
 .host-hint {
   font-size: 12px;
   color: var(--muted);

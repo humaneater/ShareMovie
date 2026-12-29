@@ -2,6 +2,8 @@ import {
   RoomRTC,
   captureScreenOrTabStream,
   captureVideoElementStream,
+  captureObsDeviceStream,
+  enumerateMediaDevices,
   setVideoMonitorMuted,
 } from '/webrtc.js';
 
@@ -43,6 +45,9 @@ const latencyText = $('latencyText');
 const videoStatsText = $('videoStatsText');
 const qualitySelect = $('qualitySelect');
 const hostToolbar = $('hostToolbar');
+const obsBar = $('obsBar');
+const obsVideoSelect = $('obsVideoSelect');
+const obsAudioSelect = $('obsAudioSelect');
 const urlSyncBar = $('urlSyncBar');
 const urlInput = $('urlInput');
 const btnStopShare = $('btnStopShare');
@@ -288,6 +293,7 @@ function setActiveSourceButton(mode) {
   document.querySelectorAll('.source-btn[data-mode]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.mode === mode);
   });
+  obsBar.classList.toggle('hidden', mode !== 'obs');
   urlSyncBar.classList.toggle('hidden', mode !== 'url');
   btnStopShare.classList.toggle('hidden', mode === 'none');
 }
@@ -397,7 +403,110 @@ async function startScreenShare() {
 
   const hasAudio = stream.getAudioTracks().length > 0;
   await state.rtc.setLocalStream(stream);
-  showToast(hasAudio ? '已开始共享画面与声音' : '已共享画面（未检测到声音，若需声音请勾选“共享标签页音频”）');
+  showToast(hasAudio ? '已开始共享画面与声音' : '已共享画面（未检测到声音，若需声音请勾选“共享标签页/系统音频”）');
+}
+
+async function refreshObsDevices(requestPermission = true) {
+  try {
+    const { videoDevices, audioDevices } = await enumerateMediaDevices(requestPermission);
+
+    obsVideoSelect.innerHTML = '';
+    if (videoDevices.length === 0) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = '未检测到 OBS 虚拟摄像机或摄像头（请先在 OBS 启动虚拟摄像机）';
+      obsVideoSelect.appendChild(opt);
+    } else {
+      let obsIdx = -1;
+      videoDevices.forEach((d, idx) => {
+        const opt = document.createElement('option');
+        opt.value = d.deviceId;
+        const label = d.label || `视频设备 ${idx + 1}`;
+        opt.textContent = /obs/i.test(label) ? `🎥 ${label}（推荐）` : label;
+        obsVideoSelect.appendChild(opt);
+        if (obsIdx === -1 && /obs/i.test(label)) obsIdx = idx;
+      });
+      if (obsIdx !== -1) obsVideoSelect.selectedIndex = obsIdx;
+    }
+
+    obsAudioSelect.innerHTML = '';
+    const sysOpt = document.createElement('option');
+    sysOpt.value = '__system__';
+    sysOpt.textContent = '🔊 混入系统/标签页声音（无需虚拟声卡，推荐）';
+    obsAudioSelect.appendChild(sysOpt);
+
+    let virtualAudioVal = null;
+    audioDevices.forEach((d, idx) => {
+      const opt = document.createElement('option');
+      opt.value = d.deviceId;
+      const label = d.label || `音频输入 ${idx + 1}`;
+      opt.textContent = `🎙️ ${label}`;
+      obsAudioSelect.appendChild(opt);
+      if (!virtualAudioVal && /cable|voicemeeter|stereo mix|立体声混音|obs/i.test(label)) {
+        virtualAudioVal = d.deviceId;
+      }
+    });
+
+    const noneOpt = document.createElement('option');
+    noneOpt.value = '__none__';
+    noneOpt.textContent = '🔇 仅画面（无声音）';
+    obsAudioSelect.appendChild(noneOpt);
+
+    if (virtualAudioVal) {
+      obsAudioSelect.value = virtualAudioVal;
+    }
+
+    const foundObs = videoDevices.some((d) => /obs/i.test(d.label || ''));
+    showToast(foundObs ? '已检测到 OBS Virtual Camera！' : `已扫描到 ${videoDevices.length} 个视频设备`);
+  } catch (err) {
+    showToast(err.message || '设备扫描失败');
+  }
+}
+
+async function startObsStream() {
+  const videoDeviceId = obsVideoSelect.value;
+  if (!videoDeviceId) {
+    showToast('请先在 OBS 启动「虚拟摄像机」，再点击「刷新设备」');
+    return;
+  }
+  const audioChoice = obsAudioSelect.value;
+
+  let stream;
+  try {
+    stream = await captureObsDeviceStream({ videoDeviceId, audioChoice });
+  } catch (err) {
+    if (err.name !== 'NotAllowedError') {
+      showToast(err.message || '无法启动 OBS 推流，请确认 OBS 虚拟摄像机已开启');
+    }
+    return;
+  }
+
+  await stopHostMedia({ notify: false });
+  state.sourceMode = 'screen';
+  state.activeStream = stream;
+  setActiveSourceButton('obs');
+  sendWS({ type: 'source-mode', mode: 'screen' });
+
+  setVideoMonitorMuted(hostVideo, true);
+  hostVideo.muted = true;
+  hostVideo.controls = false;
+  hostVideo.srcObject = stream;
+  showPlayer('host');
+  hostVideo.play().catch(() => {});
+
+  const videoTrack = stream.getVideoTracks()[0];
+  if (videoTrack) {
+    videoTrack.onended = () => {
+      if (state.activeStream === stream) {
+        stopHostMedia();
+        showToast('OBS 画面已停止');
+      }
+    };
+  }
+
+  const hasAudio = stream.getAudioTracks().length > 0;
+  await state.rtc.setLocalStream(stream);
+  showToast(hasAudio ? '已开始推送 OBS 画面与声音' : '已开始推送 OBS 画面（无声音）');
 }
 
 // HLS dynamic loader (loaded on demand only when playing .m3u8)
@@ -740,6 +849,12 @@ $('fileInput').addEventListener('change', async (ev) => {
 });
 
 $('btnShareScreen').addEventListener('click', () => startScreenShare());
+$('btnModeObs').addEventListener('click', () => {
+  setActiveSourceButton('obs');
+  refreshObsDevices(true);
+});
+$('scanObsBtn').addEventListener('click', () => refreshObsDevices(true));
+$('startObsBtn').addEventListener('click', () => startObsStream());
 $('btnModeUrl').addEventListener('click', () => {
   setActiveSourceButton('url');
   urlInput.focus();

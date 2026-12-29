@@ -84,11 +84,29 @@
     <div id="hostToolbar" class="host-toolbar hidden">
       <div class="source-tabs">
         <button id="btnPickFile" class="source-btn" data-mode="file">📁 本地视频文件</button>
-        <button id="btnShareScreen" class="source-btn" data-mode="screen">🌐 共享网页 / 播放器</button>
+        <button id="btnShareScreen" class="source-btn" data-mode="screen">🖥️ 共享屏幕 / 程序窗口 / 网页</button>
+        <button id="btnModeObs" class="source-btn" data-mode="obs">🎥 OBS 虚拟摄像机</button>
         <button id="btnModeUrl" class="source-btn" data-mode="url">🔗 视频直链同步</button>
         <button id="btnStopShare" class="source-btn source-btn-stop hidden">■ 停止当前画面</button>
       </div>
       <input id="fileInput" type="file" accept="video/*,.mp4,.webm,.ogg,.mov" class="hidden" />
+
+      <div id="obsBar" class="obs-bar hidden">
+        <div class="obs-controls">
+          <select id="obsVideoSelect" class="obs-select" title="选择视频输入设备（如 OBS Virtual Camera）">
+            <option value="">点击右侧「扫描设备」获取 OBS 摄像机…</option>
+          </select>
+          <select id="obsAudioSelect" class="obs-select" title="选择声音来源">
+            <option value="__system__">🔊 混入系统/标签页声音（无需虚拟声卡）</option>
+            <option value="__none__">🔇 仅画面（无声音）</option>
+          </select>
+          <button id="scanObsBtn" class="btn btn-secondary btn-sm">刷新设备</button>
+          <button id="startObsBtn" class="btn btn-primary btn-sm">开始 OBS 推流</button>
+        </div>
+        <div class="obs-tip">
+          用法：在 OBS 中添加「窗口采集 / 游戏采集」选好程序 → 点击 OBS 右下角「启动虚拟摄像机」→ 在上方选 <strong>OBS Virtual Camera</strong> 点开始推流。
+        </div>
+      </div>
 
       <div id="urlSyncBar" class="url-bar hidden">
         <input id="urlInput" type="url" placeholder="粘贴视频直链（支持 .mp4 / .webm / .m3u8）" />
@@ -96,7 +114,7 @@
       </div>
 
       <div id="hostHint" class="host-hint">
-        拖入本地 MP4/WebM 直接推流；看 B站 / YouTube / 爱奇艺或 MKV 请点「共享网页/播放器」并勾选「同时共享标签页音频」。
+        可拖入本地 MP4/WebM；点「共享屏幕/程序窗口/网页」直接选程序或标签页；或用「OBS 虚拟摄像机」自由编排任意程序画面。
       </div>
     </div>
 
