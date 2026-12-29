@@ -547,10 +547,25 @@ export async function captureObsDeviceStream({ videoDeviceId, audioChoice }) {
     videoConstraints.deviceId = { exact: videoDeviceId };
   }
 
-  const videoStream = await navigator.mediaDevices.getUserMedia({
-    video: videoConstraints,
-    audio: false,
-  });
+  let videoStream;
+  try {
+    videoStream = await navigator.mediaDevices.getUserMedia({
+      video: videoConstraints,
+      audio: false,
+    });
+  } catch (err) {
+    // Fallback to relaxed constraints if strict 1080p60 fails on some virtual cams
+    if (err.name === 'OverconstrainedError') {
+      videoStream = await navigator.mediaDevices.getUserMedia({
+        video: videoDeviceId ? { deviceId: { exact: videoDeviceId } } : true,
+        audio: false,
+      });
+    } else if (err.name === 'NotReadableError') {
+      throw new Error('无法读取 OBS 虚拟摄像机：请先点击 OBS 右下角的「启动虚拟摄像机」（按钮变成「停止虚拟摄像机」后），再点开始推流！');
+    } else {
+      throw err;
+    }
+  }
 
   const videoTrack = videoStream.getVideoTracks()[0];
   if (videoTrack && 'contentHint' in videoTrack) {
