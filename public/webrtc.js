@@ -5,10 +5,69 @@
  */
 
 export const QUALITY_PRESETS = {
-  low: { label: '省流 720p', maxBitrate: 2_000_000, maxFramerate: 30 },
-  medium: { label: '电影 1080p', maxBitrate: 4_500_000, maxFramerate: 30 },
-  high: { label: '高清 60fps', maxBitrate: 8_000_000, maxFramerate: 60 },
+  low: { label: '省流 720p', maxBitrate: 2_500_000, minBitrateKbps: 1000, startBitrateKbps: 2000, maxFramerate: 30, degradation: 'balanced' },
+  medium: { label: '电影 1080p', maxBitrate: 6_000_000, minBitrateKbps: 2000, startBitrateKbps: 4500, maxFramerate: 30, degradation: 'maintain-resolution' },
+  high: { label: '高清 60fps', maxBitrate: 12_000_000, minBitrateKbps: 3500, startBitrateKbps: 8000, maxFramerate: 60, degradation: 'maintain-resolution' },
+  ultra: { label: '原画拉满 20M', maxBitrate: 20_000_000, minBitrateKbps: 5000, startBitrateKbps: 12000, maxFramerate: 60, degradation: 'maintain-resolution' },
 };
+
+/**
+ * Tune video SDP bitrate hints & b=AS bandwidth line so Chrome unlocks full
+ * bandwidth (up to 20 Mbps) and starts sharp at 1080p instead of 360p mud.
+ */
+function tuneVideoBitrateSdp(sdp, preset) {
+  if (!sdp || !preset) return sdp;
+  const maxKbps = Math.round(preset.maxBitrate / 1000);
+  const minKbps = preset.minBitrateKbps || 1500;
+  const startKbps = preset.startBitrateKbps || 4000;
+
+  const lines = sdp.split('\r\n');
+  const videoPayloads = new Set();
+  for (const line of lines) {
+    const m = line.match(/^a=rtpmap:(\d+)\s+(H264|VP9|VP8|AV1)\/90000/i);
+    if (m) videoPayloads.add(m[1]);
+  }
+  if (videoPayloads.size === 0) return sdp;
+
+  const updated = [];
+  let inVideoSection = false;
+  let bAsInserted = false;
+  for (const line of lines) {
+    if (line.startsWith('m=video ')) {
+      inVideoSection = true;
+      bAsInserted = false;
+      updated.push(line);
+      continue;
+    }
+    if (line.startsWith('m=') && !line.startsWith('m=video ')) {
+      inVideoSection = false;
+    }
+    if (inVideoSection && line.startsWith('b=AS:')) {
+      updated.push(`b=AS:${maxKbps}`);
+      bAsInserted = true;
+      continue;
+    }
+    if (inVideoSection && !bAsInserted && line.startsWith('c=IN ')) {
+      updated.push(line);
+      updated.push(`b=AS:${maxKbps}`);
+      bAsInserted = true;
+      continue;
+    }
+
+    const fmtp = line.match(/^a=fmtp:(\d+)\s+(.*)$/);
+    if (fmtp && videoPayloads.has(fmtp[1])) {
+      let out = line
+        .replace(/;?x-google-min-bitrate=\d+/g, '')
+        .replace(/;?x-google-start-bitrate=\d+/g, '')
+        .replace(/;?x-google-max-bitrate=\d+/g, '');
+      out += `;x-google-min-bitrate=${minKbps};x-google-start-bitrate=${startKbps};x-google-max-bitrate=${maxKbps}`;
+      updated.push(out);
+    } else {
+      updated.push(line);
+    }
+  }
+  return updated.join('\r\n');
+}
 
 /**
  * Enhance Opus SDP parameters for high-fidelity stereo movie audio and disable DTX
@@ -127,6 +186,8 @@ export async function captureScreenOrTabStream() {
   }
   const rawStream = await navigator.mediaDevices.getDisplayMedia({
     video: {
+      width: { ideal: 1920 },
+      height: { ideal: 1080 },
       frameRate: { ideal: 30, max: 60 },
       cursor: 'motion',
     },
@@ -143,7 +204,8 @@ export async function captureScreenOrTabStream() {
 
   const videoTrack = rawStream.getVideoTracks()[0];
   if (videoTrack && 'contentHint' in videoTrack) {
-    videoTrack.contentHint = 'motion';
+    // 'detail' keeps crisp 1080p resolution & subtitles instead of downscaling to 360p
+    videoTrack.contentHint = 'detail';
   }
   const rawAudioTrack = rawStream.getAudioTracks()[0];
   if (rawAudioTrack && 'contentHint' in rawAudioTrack) {
@@ -167,7 +229,7 @@ export function captureVideoElementStream(videoEl) {
   const rawStream = captureFn.call(videoEl);
   const videoTracks = rawStream.getVideoTracks();
   if (videoTracks[0] && 'contentHint' in videoTracks[0]) {
-    videoTracks[0].contentHint = 'motion';
+    videoTracks[0].contentHint = 'detail';
   }
 
   const ctx = getAudioContext();
@@ -278,6 +340,9 @@ export class RoomRTC {
     };
 
     pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'connected' && this.role === 'host') {
+        this._applyQualityToPeer(pc);
+      }
       if (this.onPeerState) {
         this.onPeerState(peerId, pc.connectionState);
       }
@@ -369,6 +434,34 @@ export class RoomRTC {
     this.quality = presetKey;
     for (const entry of this.peers.values()) {
       await this._applyQualityToPeer(entry.pc);
+      if (this.role === 'host' && this.localStream) {
+        await this._renegotiate(entry);
+      }
+    }
+  }
+
+  _preferHardwareCodec(pc) {
+    try {
+      if (typeof RTCRtpSender === 'undefined' || !RTCRtpSender.getCapabilities) return;
+      const caps = RTCRtpSender.getCapabilities('video');
+      if (!caps || !caps.codecs) return;
+      // Prefer GPU-accelerated H264 first, then VP9, then VP8, keeping RTX/FEC intact
+      const rank = (c) => {
+        const mime = (c.mimeType || '').toLowerCase();
+        if (mime === 'video/h264') return 0;
+        if (mime === 'video/vp9') return 1;
+        if (mime === 'video/vp8') return 2;
+        if (mime === 'video/rtx' || mime === 'video/red' || mime === 'video/ulpfec') return 3;
+        return 4;
+      };
+      const sorted = [...caps.codecs].sort((a, b) => rank(a) - rank(b));
+      for (const t of pc.getTransceivers()) {
+        if (t.sender?.track?.kind === 'video' && typeof t.setCodecPreferences === 'function') {
+          t.setCodecPreferences(sorted);
+        }
+      }
+    } catch {
+      // Ignore if browser does not allow codec preference reordering
     }
   }
 
@@ -381,8 +474,11 @@ export class RoomRTC {
         if (!params.encodings || params.encodings.length === 0) {
           params.encodings = [{}];
         }
+        params.degradationPreference = preset.degradation || 'maintain-resolution';
         params.encodings[0].maxBitrate = preset.maxBitrate;
         params.encodings[0].maxFramerate = preset.maxFramerate;
+        params.encodings[0].scaleResolutionDownBy = 1.0;
+        params.encodings[0].networkPriority = 'high';
         await sender.setParameters(params);
       } catch {
         // Ignore browser-specific parameter restrictions
@@ -398,8 +494,10 @@ export class RoomRTC {
     }
     entry.makingOffer = true;
     try {
+      this._preferHardwareCodec(pc);
+      const preset = QUALITY_PRESETS[this.quality] || QUALITY_PRESETS.medium;
       const offer = await pc.createOffer();
-      offer.sdp = tuneStereoAudioSdp(offer.sdp);
+      offer.sdp = tuneVideoBitrateSdp(tuneStereoAudioSdp(offer.sdp), preset);
       await pc.setLocalDescription(offer);
       await this._applyQualityToPeer(pc);
       this.sendSignal(peerId, { kind: 'offer', sdp: pc.localDescription.toJSON() });
@@ -425,8 +523,11 @@ export class RoomRTC {
 
     if (data.kind === 'answer') {
       if (pc.signalingState === 'have-local-offer') {
-        await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+        const preset = QUALITY_PRESETS[this.quality] || QUALITY_PRESETS.medium;
+        const tunedSdp = tuneVideoBitrateSdp(tuneStereoAudioSdp(data.sdp.sdp), preset);
+        await pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: tunedSdp }));
         await this._flushCandidates(entry);
+        await this._applyQualityToPeer(pc);
       }
       return;
     }
@@ -483,6 +584,7 @@ export class RoomRTC {
         let fps = 0;
         let bitrateKbps = 0;
         let isRelay = false;
+        let limitReason = null;
         const candidates = new Map();
 
         stats.forEach((r) => {
@@ -508,6 +610,9 @@ export class RoomRTC {
             width = r.frameWidth || width;
             height = r.frameHeight || height;
             fps = Math.round(r.framesPerSecond || fps);
+            if (r.qualityLimitationReason && r.qualityLimitationReason !== 'none') {
+              limitReason = r.qualityLimitationReason;
+            }
             const bytes = this.role === 'viewer' ? r.bytesReceived : r.bytesSent;
             if (typeof bytes === 'number' && typeof r.timestamp === 'number') {
               if (primary.prevTimestamp > 0 && r.timestamp > primary.prevTimestamp) {
@@ -527,6 +632,7 @@ export class RoomRTC {
           height,
           fps,
           bitrateKbps,
+          limitReason,
           transport: isRelay ? 'TURN 中转' : 'P2P 直连',
           state: primary.pc.connectionState,
         });

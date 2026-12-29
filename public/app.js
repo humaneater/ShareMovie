@@ -190,7 +190,8 @@ function initRTC(role) {
       const rtt = hasRtcRtt ? s.rttMs : state.wsRttMs;
       const res = s.width && s.height ? `${s.width}x${s.height}@${s.fps}fps` : '';
       const mbps = s.bitrateKbps ? `${(s.bitrateKbps / 1000).toFixed(1)} Mbps` : '';
-      const parts = [res, mbps, s.transport].filter(Boolean);
+      const limitTag = s.limitReason === 'cpu' ? 'CPU受限' : s.limitReason === 'bandwidth' ? '带宽受限' : '';
+      const parts = [res, mbps, s.transport, limitTag].filter(Boolean);
       updateLatencyBadge(rtt, parts.length ? parts.join(' · ') : '已连接', hasRtcRtt ? '视频延迟' : '信令');
     },
     onPeerState: (peerId, connState) => {
