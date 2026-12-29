@@ -61,6 +61,7 @@ const emptyTitle = $('emptyTitle');
 const emptyDesc = $('emptyDesc');
 const unmuteOverlay = $('unmuteOverlay');
 const viewerControls = $('viewerControls');
+const reconnectBtn = $('reconnectBtn');
 const toggleControlsBtn = $('toggleControlsBtn');
 const danmakuLayer = $('danmakuLayer');
 const chatDrawer = $('chatDrawer');
@@ -274,6 +275,7 @@ function enterRoomUI({ roomId, role, peersCount }) {
 
   hostToolbar.classList.toggle('hidden', role !== 'host');
   qualitySelect.classList.toggle('hidden', role !== 'host');
+  reconnectBtn.classList.toggle('hidden', role !== 'viewer');
 
   const url = new URL(location.href);
   url.searchParams.set('room', roomId);
@@ -744,6 +746,7 @@ async function leaveRoom(closeWs = true) {
   clearTimeout(state.controlsHideTimer);
   toggleControlsBtn.textContent = '底栏';
   toggleControlsBtn.classList.add('hidden');
+  reconnectBtn.classList.add('hidden');
   remoteVideo.srcObject = null;
   chatMessages.innerHTML = '';
 
@@ -804,6 +807,13 @@ $('copyLinkBtn').addEventListener('click', async () => {
 
 $('leaveRoomBtn').addEventListener('click', () => leaveRoom(true));
 $('toggleChatBtn').addEventListener('click', () => chatDrawer.classList.toggle('hidden'));
+reconnectBtn.addEventListener('click', () => {
+  if (state.rtc && state.hostId) {
+    remoteVideo.srcObject = null;
+    state.rtc.requestReconnect(state.hostId);
+    showToast('正在向房主重新握手建立 P2P 连接…');
+  }
+});
 toggleControlsBtn.addEventListener('click', () => setViewerControlsHidden(!state.controlsForceHidden));
 $('vcHideBtn').addEventListener('click', () => setViewerControlsHidden(true));
 

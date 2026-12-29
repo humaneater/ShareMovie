@@ -61,9 +61,8 @@ def get_ice_servers() -> list:
             pass
 
     servers: list = [
-        {"urls": ["stun:stun.qq.com:3478", "stun:stun.miwifi.com:3478"]},
-        {"urls": ["stun:stun.chat.bilibili.com:3478", "stun:stun.cloudflare.com:3478"]},
-        {"urls": ["stun:stun.l.google.com:19302"]},
+        {"urls": ["stun:stun.miwifi.com:3478", "stun:stun.chat.bilibili.com:3478"]},
+        {"urls": ["stun:stun.cloudflare.com:3478"]},
     ]
 
     turn_url = os.environ.get("TURN_URL", "").strip()

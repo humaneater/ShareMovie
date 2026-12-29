@@ -448,6 +448,7 @@ export class RoomRTC {
 
     const pc = new RTCPeerConnection({
       iceServers: this.iceServers,
+      iceCandidatePoolSize: 4,
       bundlePolicy: 'max-bundle',
       rtcpMuxPolicy: 'require',
     });
@@ -459,6 +460,7 @@ export class RoomRTC {
       prevBytes: 0,
       prevTimestamp: 0,
       makingOffer: false,
+      iceRestarts: 0,
     };
     this.peers.set(peerId, entry);
 
@@ -468,9 +470,23 @@ export class RoomRTC {
       }
     };
 
+    pc.oniceconnectionstatechange = () => {
+      if (
+        this.role === 'host'
+        && pc.iceConnectionState === 'failed'
+        && entry.iceRestarts < 2
+      ) {
+        entry.iceRestarts += 1;
+        this._renegotiate(entry, { iceRestart: true }).catch(() => {});
+      }
+    };
+
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'connected' && this.role === 'host') {
-        this._applyQualityToPeer(pc);
+      if (pc.connectionState === 'connected') {
+        entry.iceRestarts = 0;
+        if (this.role === 'host') {
+          this._applyQualityToPeer(pc);
+        }
       }
       if (this.onPeerState) {
         this.onPeerState(peerId, pc.connectionState);
@@ -615,7 +631,7 @@ export class RoomRTC {
     }
   }
 
-  async _renegotiate(entry) {
+  async _renegotiate(entry, { iceRestart = false } = {}) {
     if (entry.makingOffer) return;
     const { pc, peerId } = entry;
     if (!this.localStream || this.localStream.getTracks().length === 0) {
@@ -625,7 +641,7 @@ export class RoomRTC {
     try {
       this._preferHardwareCodec(pc);
       const preset = QUALITY_PRESETS[this.quality] || QUALITY_PRESETS.medium;
-      const offer = await pc.createOffer();
+      const offer = await pc.createOffer({ iceRestart });
       offer.sdp = tuneVideoBitrateSdp(tuneStereoAudioSdp(offer.sdp), preset);
       await pc.setLocalDescription(offer);
       await this._applyQualityToPeer(pc);
@@ -635,8 +651,25 @@ export class RoomRTC {
     }
   }
 
+  /**
+   * Viewer requests a fresh PeerConnection + Offer from Host when ICE stalls.
+   */
+  requestReconnect(hostId) {
+    if (this.role !== 'viewer' || !hostId) return;
+    this.removePeer(hostId);
+    this.sendSignal(hostId, { kind: 'request-reconnect' });
+  }
+
   async handleSignal(fromId, data) {
     if (!data || !data.kind) return;
+
+    if (data.kind === 'request-reconnect' && this.role === 'host') {
+      this.removePeer(fromId);
+      const fresh = this._createPeer(fromId);
+      await this._renegotiate(fresh);
+      return;
+    }
+
     const entry = this._createPeer(fromId);
     const { pc } = entry;
 
@@ -756,11 +789,14 @@ export class RoomRTC {
         });
 
         const connState = primary.pc.connectionState;
+        const iceState = primary.pc.iceConnectionState;
         let transportLabel = isRelay ? 'TURN 中转' : 'P2P 直连';
-        if (connState === 'new' || connState === 'connecting') {
-          transportLabel = 'P2P 连接中…';
-        } else if (connState === 'failed' || connState === 'disconnected') {
-          transportLabel = 'P2P 受限/断开';
+        if (connState === 'new' || connState === 'connecting' || iceState === 'checking') {
+          transportLabel = 'P2P 打洞中…';
+        } else if (connState === 'failed' || iceState === 'failed') {
+          transportLabel = 'P2P 失败(点重连)';
+        } else if (connState === 'disconnected' || iceState === 'disconnected') {
+          transportLabel = 'P2P 中断…';
         }
 
         this.onStats({
