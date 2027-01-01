@@ -34,6 +34,8 @@ const state = {
   danmakuTrack: 0,
   controlsForceHidden: false,
   controlsHideTimer: null,
+  wsConnectPromise: null,
+  seenChatKeys: new Set(),
 };
 
 // Elements
@@ -77,6 +79,7 @@ const chatInput = $('chatInput');
 const danmakuSwitch = $('danmakuSwitch');
 
 let toastTimer = null;
+let roomActionInFlight = false;
 function showToast(msg) {
   toastEl.textContent = msg;
   toastEl.classList.add('show');
@@ -122,17 +125,46 @@ async function fetchIceConfig() {
 }
 
 function connectWebSocket() {
-  return new Promise((resolve, reject) => {
+  // 同一个页面只保留一条连接：已连接直接复用；正在连接则复用同一个 Promise
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    return Promise.resolve(state.ws);
+  }
+  if (state.wsConnectPromise && state.ws && state.ws.readyState === WebSocket.CONNECTING) {
+    return state.wsConnectPromise;
+  }
+
+  // 清掉可能残留的旧连接，避免旧连接的 onmessage 继续收到广播
+  if (state.ws) {
+    const old = state.ws;
+    state.ws = null;
+    try {
+      old.onopen = null;
+      old.onmessage = null;
+      old.onerror = null;
+      old.onclose = null;
+      old.close();
+    } catch { }
+  }
+  stopPingLoop();
+
+  const promise = new Promise((resolve, reject) => {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${proto}//${location.host}/ws`);
     state.ws = ws;
+    let opened = false;
 
     ws.onopen = () => {
+      if (state.ws !== ws) return;
+      opened = true;
       startPingLoop();
       resolve(ws);
     };
-    ws.onerror = () => reject(new Error('无法连接到信令服务器'));
+    ws.onerror = () => {
+      if (state.ws !== ws) return;
+      if (!opened) reject(new Error('无法连接到信令服务器'));
+    };
     ws.onmessage = (ev) => {
+      if (state.ws !== ws) return;
       try {
         const msg = JSON.parse(ev.data);
         handleServerMessage(msg);
@@ -141,13 +173,24 @@ function connectWebSocket() {
       }
     };
     ws.onclose = () => {
+      if (state.ws !== ws) return;
       stopPingLoop();
+      state.ws = null;
+      roomActionInFlight = false;
+      if (!opened) reject(new Error('无法连接到信令服务器'));
       if (state.roomId) {
         appendChat('与信令服务器断开连接', null, true);
         showToast('网络连接已断开');
       }
     };
   });
+
+  state.wsConnectPromise = promise;
+  promise.then(
+    () => { if (state.wsConnectPromise === promise) state.wsConnectPromise = null; },
+    () => { if (state.wsConnectPromise === promise) state.wsConnectPromise = null; }
+  );
+  return promise;
 }
 
 function sendWS(payload) {
@@ -713,10 +756,12 @@ function handleServerMessage(msg) {
     }
 
     case 'error':
+      roomActionInFlight = false;
       showToast(msg.message || '操作失败');
       break;
 
     case 'room-created':
+      roomActionInFlight = false;
       state.clientId = msg.clientId;
       initRTC('host');
       enterRoomUI({ roomId: msg.roomId, role: 'host', peersCount: msg.peersCount });
@@ -724,6 +769,7 @@ function handleServerMessage(msg) {
       break;
 
     case 'room-joined':
+      roomActionInFlight = false;
       state.clientId = msg.clientId;
       state.hostId = msg.hostId;
       state.sourceMode = msg.sourceMode || 'none';
@@ -787,10 +833,18 @@ function handleServerMessage(msg) {
       }
       break;
 
-    case 'chat':
+    case 'chat': {
+      // 去重：即使同一页面意外收到多条相同广播，也只显示一次聊天和弹幕
+      const chatKey = msg.id || `${msg.fromId}|${msg.ts}|${msg.text}`;
+      if (state.seenChatKeys.has(chatKey)) break;
+      state.seenChatKeys.add(chatKey);
+      if (state.seenChatKeys.size > 500) {
+        state.seenChatKeys.delete(state.seenChatKeys.values().next().value);
+      }
       appendChat(msg.text, msg.nickname, false);
       spawnDanmaku(`${msg.nickname}: ${msg.text}`);
       break;
+    }
 
     case 'host-left':
       showToast(msg.message || '房主已离开');
@@ -819,6 +873,8 @@ async function leaveRoom(closeWs = true) {
   reconnectBtn.classList.add('hidden');
   remoteVideo.srcObject = null;
   chatMessages.innerHTML = '';
+  state.seenChatKeys.clear();
+  roomActionInFlight = false;
 
   const url = new URL(location.href);
   url.searchParams.delete('room');
@@ -835,6 +891,8 @@ async function joinRoomByCode(code) {
     showToast('请输入房间码');
     return;
   }
+  if (roomActionInFlight) return;
+  roomActionInFlight = true;
   try {
     await fetchIceConfig();
     await connectWebSocket();
@@ -845,11 +903,14 @@ async function joinRoomByCode(code) {
       password: '',
     });
   } catch (err) {
+    roomActionInFlight = false;
     showToast(err.message);
   }
 }
 
 $('createRoomBtn').addEventListener('click', async () => {
+  if (roomActionInFlight) return;
+  roomActionInFlight = true;
   try {
     await fetchIceConfig();
     await connectWebSocket();
@@ -859,6 +920,7 @@ $('createRoomBtn').addEventListener('click', async () => {
       password: '',
     });
   } catch (err) {
+    roomActionInFlight = false;
     showToast(err.message);
   }
 });

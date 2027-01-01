@@ -613,6 +613,7 @@ class ShareMovieServer:
                 return
             payload = {
                 "type": "chat",
+                "id": secrets.token_hex(8),
                 "fromId": ws.client_id,
                 "nickname": ws.nickname,
                 "role": ws.role,

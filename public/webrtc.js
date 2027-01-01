@@ -5,10 +5,10 @@
  */
 
 export const QUALITY_PRESETS = {
-  low: { label: '省流 720p', maxBitrate: 2_500_000, minBitrateKbps: 1000, startBitrateKbps: 2000, maxFramerate: 30, degradation: 'balanced' },
-  medium: { label: '电影 1080p', maxBitrate: 6_000_000, minBitrateKbps: 2000, startBitrateKbps: 4500, maxFramerate: 30, degradation: 'maintain-resolution' },
-  high: { label: '高清 60fps', maxBitrate: 12_000_000, minBitrateKbps: 3500, startBitrateKbps: 8000, maxFramerate: 60, degradation: 'maintain-resolution' },
-  ultra: { label: '原画拉满 20M', maxBitrate: 20_000_000, minBitrateKbps: 5000, startBitrateKbps: 12000, maxFramerate: 60, degradation: 'maintain-resolution' },
+  low: { label: '省流 720p 30fps', maxBitrate: 2_500_000, minBitrateKbps: 1000, startBitrateKbps: 2000, maxFramerate: 30, degradation: 'balanced' },
+  medium: { label: '电影 1080p 30fps', maxBitrate: 6_000_000, minBitrateKbps: 2000, startBitrateKbps: 4500, maxFramerate: 30, degradation: 'maintain-resolution' },
+  high: { label: '高清 1080p 60fps', maxBitrate: 12_000_000, minBitrateKbps: 3500, startBitrateKbps: 8000, maxFramerate: 60, degradation: 'maintain-resolution' },
+  ultra: { label: '原画拉满 60fps', maxBitrate: 20_000_000, minBitrateKbps: 5000, startBitrateKbps: 12000, maxFramerate: 60, degradation: 'maintain-resolution' },
 };
 
 /**
@@ -189,7 +189,7 @@ export async function captureScreenOrTabStream() {
     video: {
       width: { ideal: 1920 },
       height: { ideal: 1080 },
-      frameRate: { ideal: 30, max: 60 },
+      frameRate: { ideal: 60, max: 60 },
       cursor: 'motion',
     },
     audio: {
@@ -635,7 +635,7 @@ export class RoomRTC {
 
     this.peers = new Map(); // peerId -> { pc, pendingCandidates, prevBytes, prevTimestamp, makingOffer }
     this.localStream = null;
-    this.quality = 'medium';
+    this.quality = 'high';
     this._statsTimer = null;
 
     this._startStatsLoop();
@@ -810,7 +810,7 @@ export class RoomRTC {
   }
 
   async _applyQualityToPeer(pc) {
-    const preset = QUALITY_PRESETS[this.quality] || QUALITY_PRESETS.medium;
+    const preset = QUALITY_PRESETS[this.quality] || QUALITY_PRESETS.high;
     for (const sender of pc.getSenders()) {
       if (!sender.track || sender.track.kind !== 'video') continue;
       try {
@@ -839,7 +839,7 @@ export class RoomRTC {
     entry.makingOffer = true;
     try {
       this._preferHardwareCodec(pc);
-      const preset = QUALITY_PRESETS[this.quality] || QUALITY_PRESETS.medium;
+      const preset = QUALITY_PRESETS[this.quality] || QUALITY_PRESETS.high;
       const offer = await pc.createOffer({ iceRestart });
       offer.sdp = tuneVideoBitrateSdp(tuneStereoAudioSdp(offer.sdp), preset);
       await pc.setLocalDescription(offer);
@@ -884,7 +884,7 @@ export class RoomRTC {
 
     if (data.kind === 'answer') {
       if (pc.signalingState === 'have-local-offer') {
-        const preset = QUALITY_PRESETS[this.quality] || QUALITY_PRESETS.medium;
+        const preset = QUALITY_PRESETS[this.quality] || QUALITY_PRESETS.high;
         const tunedSdp = tuneVideoBitrateSdp(tuneStereoAudioSdp(data.sdp.sdp), preset);
         await pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: tunedSdp }));
         await this._flushCandidates(entry);
