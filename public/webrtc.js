@@ -424,8 +424,50 @@ export function createHdrToneMapper(rawStream, mode = 'hdr') {
 }
 
 /**
- * Capture MediaStream from a local <video> element with explicit 5.1 -> 2.0 stereo
- * downmix so Center-channel movie dialogue is never dropped by WebRTC.
+ * Build an explicit ITU-R BS.775 7.1 (8ch) & 5.1 (6ch) -> 2.0 stereo downmix graph.
+ * Web Audio's built-in `speakers` downmix only supports up to 6ch (5.1) and silently
+ * truncates 8ch (7.1) to FL/FR only—dropping Channel 2 (Center dialogue)!
+ */
+function buildSurroundDownmixer(ctx, sourceNode) {
+  const splitter = ctx.createChannelSplitter(8);
+  const merger = ctx.createChannelMerger(2);
+
+  const wire = (srcCh, dstCh, gainVal) => {
+    const g = ctx.createGain();
+    g.gain.value = gainVal;
+    splitter.connect(g, srcCh);
+    g.connect(merger, 0, dstCh);
+  };
+
+  // Standard 5.1 / 7.1 order: 0=FL, 1=FR, 2=FC(Dialogue), 3=LFE, 4=BL, 5=BR, 6=SL, 7=SR
+  // For 2.0 stereo inputs, channels 2..7 are silent zeros so stereo passes through cleanly.
+  wire(0, 0, 1.0);   // FL -> L
+  wire(1, 1, 1.0);   // FR -> R
+  wire(2, 0, 0.90);  // FC (Dialogue) -> L
+  wire(2, 1, 0.90);  // FC (Dialogue) -> R
+  wire(3, 0, 0.25);  // LFE -> L
+  wire(3, 1, 0.25);  // LFE -> R
+  wire(4, 0, 0.65);  // BL -> L
+  wire(5, 1, 0.65);  // BR -> R
+  wire(6, 0, 0.65);  // SL (7.1) -> L
+  wire(7, 1, 0.65);  // SR (7.1) -> R
+
+  // Gentle limiter prevents clipping when 8 channels sum during loud scenes
+  const limiter = ctx.createDynamicsCompressor();
+  limiter.threshold.value = -3;
+  limiter.knee.value = 12;
+  limiter.ratio.value = 8;
+  limiter.attack.value = 0.003;
+  limiter.release.value = 0.15;
+
+  sourceNode.connect(splitter);
+  merger.connect(limiter);
+  return limiter;
+}
+
+/**
+ * Capture MediaStream from a local <video> element with explicit 7.1 / 5.1 -> 2.0 stereo
+ * downmix so Center-channel movie dialogue is never dropped for either Host or Viewers.
  */
 export function captureVideoElementStream(videoEl) {
   const captureFn = videoEl.captureStream || videoEl.mozCaptureStream;
@@ -444,29 +486,22 @@ export function captureVideoElementStream(videoEl) {
       let graph = elementAudioGraphs.get(videoEl);
       if (!graph) {
         const source = ctx.createMediaElementSource(videoEl);
+        const mixedOut = buildSurroundDownmixer(ctx, source);
 
-        // Local monitor path so host still hears the movie
+        // Local monitor path so host also hears the proper 7.1/5.1->2.0 dialogue mix
         const monitorGain = ctx.createGain();
         monitorGain.gain.value = 1.0;
-        source.connect(monitorGain);
+        mixedOut.connect(monitorGain);
         monitorGain.connect(ctx.destination);
 
-        // Explicit 5.1 -> 2.0 stereo downmix path for WebRTC viewers
-        const downmixGain = ctx.createGain();
-        downmixGain.channelCount = 2;
-        downmixGain.channelCountMode = 'explicit';
-        downmixGain.channelInterpretation = 'speakers';
-        downmixGain.gain.value = 1.0;
-
+        // Stereo stream path for WebRTC viewers
         const dest = ctx.createMediaStreamDestination();
         dest.channelCount = 2;
         dest.channelCountMode = 'explicit';
         dest.channelInterpretation = 'speakers';
+        mixedOut.connect(dest);
 
-        source.connect(downmixGain);
-        downmixGain.connect(dest);
-
-        graph = { source, monitorGain, downmixGain, dest };
+        graph = { source, mixedOut, monitorGain, dest };
         elementAudioGraphs.set(videoEl, graph);
       }
 
