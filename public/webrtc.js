@@ -695,6 +695,7 @@ export class RoomRTC {
       prevTimestamp: 0,
       makingOffer: false,
       iceRestarts: 0,
+      disconnectTimer: null,
     };
     this.peers.set(peerId, entry);
 
@@ -704,23 +705,46 @@ export class RoomRTC {
       }
     };
 
-    pc.oniceconnectionstatechange = () => {
-      if (
-        this.role === 'host'
-        && pc.iceConnectionState === 'failed'
-        && entry.iceRestarts < 2
-      ) {
+    const scheduleRecovery = (delayMs) => {
+      clearTimeout(entry.disconnectTimer);
+      entry.disconnectTimer = setTimeout(() => {
+        if (this.peers.get(peerId) !== entry) return;
+        const st = pc.iceConnectionState;
+        if (st === 'connected' || st === 'completed') return;
+        if (entry.iceRestarts >= 5) return;
         entry.iceRestarts += 1;
-        this._renegotiate(entry, { iceRestart: true }).catch(() => {});
+        if (this.role === 'host') {
+          this._renegotiate(entry, { iceRestart: true }).catch(() => {});
+        } else if (this.role === 'viewer') {
+          this.sendSignal(peerId, { kind: 'request-reconnect' });
+        }
+      }, delayMs);
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      const st = pc.iceConnectionState;
+      if (st === 'connected' || st === 'completed') {
+        entry.iceRestarts = 0;
+        clearTimeout(entry.disconnectTimer);
+        return;
+      }
+      if (st === 'failed') {
+        scheduleRecovery(500);
+      } else if (st === 'disconnected') {
+        // Auto-recover if disconnected lasts more than 4 seconds
+        scheduleRecovery(4000);
       }
     };
 
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'connected') {
         entry.iceRestarts = 0;
+        clearTimeout(entry.disconnectTimer);
         if (this.role === 'host') {
           this._applyQualityToPeer(pc);
         }
+      } else if (pc.connectionState === 'failed') {
+        scheduleRecovery(500);
       }
       if (this.onPeerState) {
         this.onPeerState(peerId, pc.connectionState);
@@ -956,6 +980,7 @@ export class RoomRTC {
   removePeer(peerId) {
     const entry = this.peers.get(peerId);
     if (!entry) return;
+    clearTimeout(entry.disconnectTimer);
     try {
       entry.pc.close();
     } catch {

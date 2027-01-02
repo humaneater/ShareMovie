@@ -178,9 +178,13 @@ function connectWebSocket() {
       state.ws = null;
       roomActionInFlight = false;
       if (!opened) reject(new Error('无法连接到信令服务器'));
-      if (state.roomId) {
+      if (state.roomId && state.role === 'viewer') {
+        appendChat('信令连接中断，正在自动重连房间…', null, true);
+        showToast('网络波动，正在自动重连…');
+        scheduleViewerWsReconnect();
+      } else if (state.roomId) {
         appendChat('与信令服务器断开连接', null, true);
-        showToast('网络连接已断开');
+        showToast('信令连接已断开（已连上的 P2P 视频不受影响）');
       }
     };
   });
@@ -211,6 +215,40 @@ function stopPingLoop() {
     clearInterval(state.pingTimer);
     state.pingTimer = null;
   }
+}
+
+let wsReconnectTimer = null;
+let wsReconnectAttempts = 0;
+
+function cancelViewerWsReconnect() {
+  clearTimeout(wsReconnectTimer);
+  wsReconnectTimer = null;
+  wsReconnectAttempts = 0;
+}
+
+function scheduleViewerWsReconnect() {
+  if (state.role !== 'viewer' || !state.roomId) return;
+  if (wsReconnectTimer || wsReconnectAttempts >= 8) return;
+  const delay = Math.min(8000, 1500 * Math.pow(1.4, wsReconnectAttempts));
+  wsReconnectAttempts += 1;
+  wsReconnectTimer = setTimeout(async () => {
+    wsReconnectTimer = null;
+    if (state.role !== 'viewer' || !state.roomId) return;
+    try {
+      await fetchIceConfig();
+      await connectWebSocket();
+      wsReconnectAttempts = 0;
+      sendWS({
+        type: 'join',
+        roomId: state.roomId,
+        nickname: nicknameInput.value.trim(),
+        password: '',
+      });
+      showToast('已自动重连信令，正在恢复视频画面…');
+    } catch {
+      scheduleViewerWsReconnect();
+    }
+  }, delay);
 }
 
 function updateLatencyBadge(ms, extraText = null, label = '信令') {
@@ -855,6 +893,7 @@ function handleServerMessage(msg) {
 }
 
 async function leaveRoom(closeWs = true) {
+  cancelViewerWsReconnect();
   await stopHostMedia({ notify: false });
   if (state.rtc) {
     state.rtc.destroy();
@@ -939,9 +978,30 @@ $('copyLinkBtn').addEventListener('click', async () => {
 
 $('leaveRoomBtn').addEventListener('click', () => leaveRoom(true));
 $('toggleChatBtn').addEventListener('click', () => chatDrawer.classList.toggle('hidden'));
-reconnectBtn.addEventListener('click', () => {
+reconnectBtn.addEventListener('click', async () => {
+  if (state.role !== 'viewer' || !state.roomId) return;
+  cancelViewerWsReconnect();
+  remoteVideo.srcObject = null;
+
+  // If WebSocket signaling also disconnected, reconnect WS and re-join the room first
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+    showToast('信令已断开，正在重新连接并加入房间…');
+    try {
+      await fetchIceConfig();
+      await connectWebSocket();
+      sendWS({
+        type: 'join',
+        roomId: state.roomId,
+        nickname: nicknameInput.value.trim(),
+        password: '',
+      });
+    } catch (err) {
+      showToast(err.message || '重连失败，请检查网络后刷新页面');
+    }
+    return;
+  }
+
   if (state.rtc && state.hostId) {
-    remoteVideo.srcObject = null;
     state.rtc.requestReconnect(state.hostId);
     showToast('正在向房主重新握手建立 P2P 连接…');
   }
